@@ -617,6 +617,14 @@ enum sampler_usage {
     SAMPLER_LOWPASS,
 };
 
+// pl_shader_sample_polar uses a 64-bit gather bookkeeping mask in its
+// fragment implementation. Keep a little headroom below the 32 texel radius
+// limit and split exceptionally large downscales into multiple EWA passes.
+// This is important for e.g. rendering an 8K frame into a small window: a
+// single widened EWA kernel would otherwise exceed the shader's fixed
+// bookkeeping capacity and silently fall back to direct sampling.
+#define POLAR_MAX_STAGE_RADIUS 15.0f
+
 struct sampler_info {
     const struct pl_filter_config *config; // if applicable
     enum sampler_usage usage;
@@ -772,8 +780,95 @@ static void dispatch_sampler(struct pass_state *pass, pl_shader sh,
 
     bool ok;
     if (info.config->polar) {
-        // Polar samplers are always a single function call
-        ok = pl_shader_sample_polar(sh, src, &fparams);
+        // Polar samplers normally fit into one shader. For very large
+        // downscales, however, widening the filter can exceed the fragment
+        // implementation's fixed gather mask. Use several bounded EWA
+        // passes instead. This preserves the requested polar filter and
+        // anti-ringing behavior while keeping every generated shader legal.
+        const float src_w = fabsf(pl_rect_w(src->rect));
+        const float src_h = fabsf(pl_rect_h(src->rect));
+        const float rx = src_w > 0.0f ? src->new_w / src_w : 1.0f;
+        const float ry = src_h > 0.0f ? src->new_h / src_h : 1.0f;
+        const bool no_widening = params->skip_anti_aliasing &&
+                                 usage != SAMPLER_LOWPASS;
+        const float inv_scale = no_widening
+                              ? 1.0f
+                              : PL_MAX(1.0f / PL_MIN(rx, ry), 1.0f);
+        const float base_radius = pl_filter_radius_bound(info.config);
+        const float max_stage_scale = base_radius > 0.0f
+                                     ? POLAR_MAX_STAGE_RADIUS / base_radius
+                                     : INFINITY;
+
+        // Only renderer-managed texture sources can be split into dispatches.
+        // External samplers are left on the normal path, where the API caller
+        // owns the source lifetime and dimensions.
+        const bool split = src->tex && max_stage_scale > 1.0f &&
+                           inv_scale > max_stage_scale * (1.0f + 1e-5f);
+        if (!split) {
+            ok = pl_shader_sample_polar(sh, src, &fparams);
+        } else {
+            const int final_w = src->new_w;
+            const int final_h = src->new_h;
+            struct pl_sample_src stage = *src;
+            bool first_stage = true;
+            ok = true;
+
+            while (ok) {
+                const float stage_src_w = fabsf(pl_rect_w(stage.rect));
+                const float stage_src_h = fabsf(pl_rect_h(stage.rect));
+                int next_w = final_w;
+                int next_h = final_h;
+                if (stage_src_w / PL_MAX(final_w, 1) > max_stage_scale)
+                    next_w = PL_MAX(final_w,
+                                    (int) ceilf(stage_src_w / max_stage_scale));
+                if (stage_src_h / PL_MAX(final_h, 1) > max_stage_scale)
+                    next_h = PL_MAX(final_h,
+                                    (int) ceilf(stage_src_h / max_stage_scale));
+
+                stage.new_w = next_w;
+                stage.new_h = next_h;
+                // The first pass applies the source normalization. Once the
+                // intermediate texture is normalized, subsequent passes must
+                // not multiply it again. The final pass likewise uses 1.0.
+                stage.scale = first_stage ? src->scale : 1.0f;
+                const bool last = next_w == final_w && next_h == final_h;
+                if (last) {
+                    ok = pl_shader_sample_polar(sh, &stage, &fparams);
+                    break;
+                }
+
+                PL_TRACE(rr, "Splitting polar scaler: %dx%d -> %dx%d -> %dx%d",
+                         (int) stage_src_w, (int) stage_src_h,
+                         next_w, next_h, final_w, final_h);
+                pl_shader tsh = pl_dispatch_begin(rr->dp);
+                ok = pl_shader_sample_polar(tsh, &stage, &fparams);
+                if (!ok) {
+                    pl_dispatch_abort(rr->dp, &tsh);
+                    break;
+                }
+
+                struct img img = {
+                    .sh = tsh,
+                    .w = next_w,
+                    .h = next_h,
+                    .comps = src->components,
+                };
+                stage.tex = img_tex(pass, &img);
+                if (!stage.tex) {
+                    ok = false;
+                    break;
+                }
+
+                // The intermediate texture is a complete, positively
+                // oriented image. Keep the requested final dimensions and
+                // sample this texture in the next bounded pass.
+                stage.rect = (pl_rect2df) {
+                    .x1 = next_w,
+                    .y1 = next_h,
+                };
+                first_stage = false;
+            }
+        }
     } else if (info.dir_sep[0] && info.dir_sep[1]) {
         // Scaling is needed in both directions
         struct pl_sample_src src1 = *src, src2 = *src;

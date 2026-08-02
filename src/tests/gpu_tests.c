@@ -1320,6 +1320,22 @@ static void pl_render_tests(pl_gpu gpu)
         target.crop.x1 = target.crop.y1 = 0;
     }
 
+    // Extremely large downscales must remain on the requested EWA path. The
+    // renderer splits these into bounded polar passes instead of exceeding
+    // the fragment shader's gather bookkeeping capacity and falling back to
+    // direct sampling.
+    {
+        struct pl_render_params params = pl_render_default_params;
+        params.downscaler = &pl_filter_ewa_lanczos;
+        params.plane_downscaler = &pl_filter_ewa_lanczos;
+        params.antiringing_strength = 0.8f;
+        target.crop.x1 = target.crop.y1 = 1;
+        REQUIRE(pl_render_image(rr, &image, &target, &params));
+        pl_gpu_flush(gpu);
+        REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+        target.crop.x1 = target.crop.y1 = 0;
+    }
+
     TEST_PARAMS(deband, iterations, 3);
     TEST_PARAMS(sigmoid, center, 1);
     TEST_PARAMS(color_map, intent, PL_INTENT_ABSOLUTE_COLORIMETRIC);
