@@ -149,7 +149,11 @@ static bool resize_buffers(pl_swapchain sw, int width, int height,
     // ResizeBuffers requires every queue reference to the old backbuffers to
     // be retired first. Resize is rare and is the one deliberately blocking
     // swapchain operation.
+    pl_clock_t start = pl_clock_now();
     pl_gpu_finish(sw->gpu);
+    pl_log_cpu_time(sw->gpu->log, start, pl_clock_now(),
+                    "waiting for D3D12 queue idle before swapchain resize");
+    start = pl_clock_now();
     HRESULT hr = IDXGISwapChain3_ResizeBuffers(p->swapchain, desc.BufferCount,
         PL_MAX(width, 1), PL_MAX(height, 1), format, desc.Flags);
     if (FAILED(hr)) {
@@ -158,6 +162,8 @@ static bool resize_buffers(pl_swapchain sw, int width, int height,
                pl_d3d12_hresult_to_str(hr));
         return false;
     }
+    pl_log_cpu_time(sw->gpu->log, start, pl_clock_now(),
+                    "resizing D3D12 swapchain buffers");
     p->format = format;
     return true;
 }

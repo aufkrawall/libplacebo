@@ -4,6 +4,9 @@
  */
 
 #include "gpu.h"
+#include "../cache.h"
+
+#include <string.h>
 
 static SpvExecutionModel stage_to_spv(enum glsl_shader_stage stage)
 {
@@ -23,6 +26,57 @@ static const char *shader_target(enum glsl_shader_stage stage)
     case GLSL_SHADER_COMPUTE:  return "cs_5_1";
     }
     return NULL;
+}
+
+// Bytecode for a single shader stage. Either `blob` (freshly compiled) or
+// `cache` (retrieved from the pl_cache) owns the data; the caller keeps both
+// alive until the pipeline state has been created and then releases/reinserts
+// the respective owner.
+struct d3d12_bytecode {
+    const void *data;
+    size_t size;
+    ID3DBlob *blob;
+    pl_cache_obj cache;
+};
+
+PL_PACKED_BEGIN
+struct PL_PACKED d3d12_cache_header {
+    uint32_t bc_len;
+    uint8_t num_workgroups_used;
+};
+PL_PACKED_END
+
+// Unique seed to distinguish D3D12 DXBC cache entries from other backends.
+#define CACHE_KEY_D3D12_DXBC 0xD12D12C0B1C0DEull
+
+static uint64_t d3d12_pass_cache_signature(pl_gpu gpu,
+                                           const struct pl_pass_params *params,
+                                           enum glsl_shader_stage stage)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+
+    uint64_t hash = CACHE_KEY_D3D12_DXBC;
+    pl_hash_merge(&hash, (uint64_t) stage);
+    pl_hash_merge(&hash, pl_str0_hash(params->glsl_shader));
+    if (params->type == PL_PASS_RASTER && stage == GLSL_SHADER_VERTEX)
+        pl_hash_merge(&hash, pl_str0_hash(params->vertex_shader));
+
+    // Compiler/toolchain versions change the generated DXBC bytecode, so they
+    // are part of the verification signature.
+    pl_hash_merge(&hash, p->spirv->signature);
+
+    unsigned spvc_major, spvc_minor, spvc_patch;
+    spvc_get_version(&spvc_major, &spvc_minor, &spvc_patch);
+    pl_hash_merge(&hash, spvc_major);
+    pl_hash_merge(&hash, spvc_minor);
+    pl_hash_merge(&hash, spvc_patch);
+
+    pl_hash_merge(&hash, ((uint64_t) p->compiler_version.major << 48)
+                       | ((uint64_t) p->compiler_version.minor << 32)
+                       | ((uint64_t) p->compiler_version.build << 16)
+                       |  (uint64_t) p->compiler_version.revision);
+    pl_hash_merge(&hash, (uint64_t) p->feature_level);
+    return hash;
 }
 
 #define SC(call)                                                            \
@@ -63,18 +117,41 @@ static void classify_desc(const struct pl_desc *desc,
     }
 }
 
-static ID3DBlob *compile_shader(pl_gpu gpu, struct pl_pass_t *pass,
-                               enum glsl_shader_stage stage, const char *glsl,
-                               bool *num_workgroups_used,
-                               int num_workgroups_binding)
+static bool compile_shader(pl_gpu gpu, struct pl_pass_t *pass,
+                           enum glsl_shader_stage stage, const char *glsl,
+                           bool *num_workgroups_used,
+                           int num_workgroups_binding,
+                           struct d3d12_bytecode *out)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    pl_cache cache = pl_gpu_cache(gpu);
+    pl_cache_obj obj = {0};
+    obj.key = d3d12_pass_cache_signature(gpu, &pass->params, stage);
+    if (cache && pl_cache_get(cache, &obj)) {
+        if (obj.size >= sizeof(struct d3d12_cache_header)) {
+            const struct d3d12_cache_header *hdr = obj.data;
+            if (hdr->bc_len == obj.size - sizeof(*hdr)) {
+                *num_workgroups_used = hdr->num_workgroups_used;
+                *out = (struct d3d12_bytecode) {
+                    .data = (const uint8_t *) obj.data + sizeof(*hdr),
+                    .size = hdr->bc_len,
+                    .cache = obj,
+                };
+                if (stage != GLSL_SHADER_VERTEX)
+                    PL_DEBUG(gpu, "Using cached DXBC shaders");
+                return true;
+            }
+        }
+        pl_cache_obj_free(&obj);
+    }
+
     void *tmp = pl_tmp(NULL);
     spvc_context sc = NULL;
     spvc_compiler compiler = NULL;
     const char *hlsl = NULL;
     ID3DBlob *bytecode = NULL;
     ID3DBlob *errors = NULL;
+    bool success = false;
 
     pl_clock_t start = pl_clock_now();
     pl_str spirv = pl_spirv_compile_glsl(p->spirv, tmp, gpu->glsl, stage, glsl);
@@ -179,6 +256,29 @@ static ID3DBlob *compile_shader(pl_gpu gpu, struct pl_pass_t *pass,
     pl_log_cpu_time(gpu->log, after_spvc, pl_clock_now(),
                     "translating HLSL to DXBC");
 
+    *out = (struct d3d12_bytecode) {
+        .data = ID3D10Blob_GetBufferPointer(bytecode),
+        .size = ID3D10Blob_GetBufferSize(bytecode),
+        .blob = bytecode,
+    };
+
+    if (cache) {
+        size_t size = sizeof(struct d3d12_cache_header) + out->size;
+        struct d3d12_cache_header *hdr = pl_alloc(NULL, size);
+        *hdr = (struct d3d12_cache_header) {
+            .bc_len = out->size,
+            .num_workgroups_used = *num_workgroups_used,
+        };
+        memcpy(hdr + 1, out->data, out->size);
+        pl_cache_set(cache, &(pl_cache_obj) {
+            .key = obj.key,
+            .data = hdr,
+            .size = size,
+            .free = pl_free,
+        });
+    }
+
+    success = true;
 error:
     if (hlsl) {
         int level = bytecode ? PL_LOG_DEBUG : PL_LOG_ERR;
@@ -189,7 +289,7 @@ error:
     if (sc)
         spvc_context_destroy(sc);
     pl_free(tmp);
-    return bytecode;
+    return success;
 }
 
 static bool create_root_signature(pl_gpu gpu, struct pl_pass_t *pass)
@@ -286,7 +386,8 @@ error:
 }
 
 static bool create_raster_pipeline(pl_gpu gpu, struct pl_pass_t *pass,
-                                   ID3DBlob *vs, ID3DBlob *ps)
+                                   const void *vs_data, size_t vs_size,
+                                   const void *ps_data, size_t ps_size)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct d3d12_ctx *ctx = p->ctx;
@@ -325,8 +426,8 @@ static bool create_raster_pipeline(pl_gpu gpu, struct pl_pass_t *pass,
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {
         .pRootSignature = pass_p->root_signature,
-        .VS = { ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs) },
-        .PS = { ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps) },
+        .VS = { vs_data, vs_size },
+        .PS = { ps_data, ps_size },
         .BlendState = {
             .RenderTarget = { [0] = target_blend },
         },
@@ -362,14 +463,14 @@ static bool create_raster_pipeline(pl_gpu gpu, struct pl_pass_t *pass,
 }
 
 static bool create_compute_pipeline(pl_gpu gpu, struct pl_pass_t *pass,
-                                    ID3DBlob *cs)
+                                    const void *cs_data, size_t cs_size)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct d3d12_ctx *ctx = p->ctx;
     struct pl_pass_d3d12 *pass_p = PL_PRIV(pass);
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {
         .pRootSignature = pass_p->root_signature,
-        .CS = { ID3D10Blob_GetBufferPointer(cs), ID3D10Blob_GetBufferSize(cs) },
+        .CS = { cs_data, cs_size },
     };
     D3D12(ID3D12Device_CreateComputePipelineState(p->dev, &desc,
         &IID_ID3D12PipelineState, (void **) &pass_p->pipeline));
@@ -413,21 +514,21 @@ const struct pl_pass_t *pl_d3d12_pass_create(
     pass_p->uav_offset = pass_p->srv_offset + pass_p->num_srv;
     pass_p->sampler_offset = 0;
 
-    ID3DBlob *vs = NULL, *ps = NULL, *cs = NULL;
+    struct d3d12_bytecode vs = {0}, ps = {0}, cs = {0};
     if (params->type == PL_PASS_RASTER) {
-        vs = compile_shader(gpu, pass, GLSL_SHADER_VERTEX,
+        if (!compile_shader(gpu, pass, GLSL_SHADER_VERTEX,
                             params->vertex_shader, &pass_p->num_workgroups_used,
-                            pass_p->num_workgroups_binding);
-        ps = compile_shader(gpu, pass, GLSL_SHADER_FRAGMENT,
+                            pass_p->num_workgroups_binding, &vs) ||
+            !compile_shader(gpu, pass, GLSL_SHADER_FRAGMENT,
                             params->glsl_shader, &pass_p->num_workgroups_used,
-                            pass_p->num_workgroups_binding);
-        if (!vs || !ps)
+                            pass_p->num_workgroups_binding, &ps))
+        {
             goto error;
+        }
     } else {
-        cs = compile_shader(gpu, pass, GLSL_SHADER_COMPUTE,
+        if (!compile_shader(gpu, pass, GLSL_SHADER_COMPUTE,
                             params->glsl_shader, &pass_p->num_workgroups_used,
-                            pass_p->num_workgroups_binding);
-        if (!cs)
+                            pass_p->num_workgroups_binding, &cs))
             goto error;
         if (pass_p->num_workgroups_used)
             pass_p->num_cbv = PL_MAX(pass_p->num_cbv,
@@ -438,21 +539,34 @@ const struct pl_pass_t *pl_d3d12_pass_create(
     if (!create_root_signature(gpu, pass))
         goto error;
     if (params->type == PL_PASS_RASTER) {
-        if (!create_raster_pipeline(gpu, pass, vs, ps))
+        if (!create_raster_pipeline(gpu, pass, vs.data, vs.size,
+                                    ps.data, ps.size))
             goto error;
-    } else if (!create_compute_pipeline(gpu, pass, cs)) {
+    } else if (!create_compute_pipeline(gpu, pass, cs.data, cs.size)) {
         goto error;
     }
 
-    SAFE_RELEASE(vs);
-    SAFE_RELEASE(ps);
-    SAFE_RELEASE(cs);
+    // Reinsert cache entries so later lookups (e.g. after dispatch cache
+    // eviction) hit the in-memory cache instead of the disk backend.
+    pl_cache cache = pl_gpu_cache(gpu);
+    if (vs.cache.data)
+        pl_cache_set(cache, &vs.cache);
+    if (ps.cache.data)
+        pl_cache_set(cache, &ps.cache);
+    if (cs.cache.data)
+        pl_cache_set(cache, &cs.cache);
+    SAFE_RELEASE(vs.blob);
+    SAFE_RELEASE(ps.blob);
+    SAFE_RELEASE(cs.blob);
     return pass;
 
 error:
-    SAFE_RELEASE(vs);
-    SAFE_RELEASE(ps);
-    SAFE_RELEASE(cs);
+    pl_cache_obj_free(&vs.cache);
+    pl_cache_obj_free(&ps.cache);
+    pl_cache_obj_free(&cs.cache);
+    SAFE_RELEASE(vs.blob);
+    SAFE_RELEASE(ps.blob);
+    SAFE_RELEASE(cs.blob);
     pl_d3d12_pass_destroy(gpu, pass);
     return NULL;
 }

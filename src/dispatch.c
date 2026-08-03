@@ -948,6 +948,8 @@ static struct pass *finalize_pass(pl_dispatch dp, pl_shader sh,
         PL_ERR(dp, "Failed creating render pass for dispatch");
         // Add it anyway
     }
+    if (pass->pass)
+        PL_DEBUG(dp, "Compiled new pass (cache miss)");
 
     struct pl_pass_run_params *rparams = &pass->run_params;
     rparams->pass = pass->pass;
