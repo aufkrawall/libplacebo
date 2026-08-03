@@ -234,6 +234,31 @@ void pl_d3d12_schedule_callback(pl_gpu gpu, void (*callback)(void *), void *priv
     }));
 }
 
+void pl_d3d12_schedule_callback_pending(pl_gpu gpu, void (*callback)(void *), void *priv)
+{
+    if (!callback)
+        return;
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    uint64_t value;
+    if (p->current_cmd >= 0 && p->cmds.elem[p->current_cmd].open) {
+        // Defer to the fence of the currently open command list instead of
+        // submitting it eagerly. This allows uploads to be batched together
+        // with the rest of the frame's work in a single submission.
+        value = pl_d3d12_pending_fence(gpu);
+    } else {
+        value = pl_d3d12_cmd_submit(gpu);
+    }
+    if (value <= completed_fence(p)) {
+        callback(priv);
+        return;
+    }
+    PL_ARRAY_APPEND(gpu, p->callbacks, ((struct d3d12_callback) {
+        .callback = callback,
+        .priv = priv,
+        .fence_value = value,
+    }));
+}
+
 void pl_d3d12_timer_start(pl_gpu gpu, pl_timer timer)
 {
     if (!timer)

@@ -625,7 +625,7 @@ bool pl_d3d12_tex_upload(pl_gpu gpu,
             pl_d3d12_timer_end(gpu, params->timer);
         pl_free(slices);
         if (ok && params->callback)
-            pl_d3d12_schedule_callback(gpu, params->callback, params->priv);
+            pl_d3d12_schedule_callback_pending(gpu, params->callback, params->priv);
         return ok;
     }
 
@@ -692,7 +692,7 @@ bool pl_d3d12_tex_upload(pl_gpu gpu,
     pl_d3d12_timer_end(gpu, params->timer);
     tex_p->last_use = pl_d3d12_pending_fence(gpu);
     if (params->callback)
-        pl_d3d12_schedule_callback(gpu, params->callback, params->priv);
+        pl_d3d12_schedule_callback_pending(gpu, params->callback, params->priv);
     return true;
 }
 

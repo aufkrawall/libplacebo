@@ -140,6 +140,7 @@ void pl_d3d12_poll(pl_gpu gpu);
 void pl_d3d12_defer_release(pl_gpu gpu, IUnknown *object);
 void pl_d3d12_defer_release_pending(pl_gpu gpu, IUnknown *object);
 void pl_d3d12_schedule_callback(pl_gpu gpu, void (*callback)(void *), void *priv);
+void pl_d3d12_schedule_callback_pending(pl_gpu gpu, void (*callback)(void *), void *priv);
 void pl_d3d12_timer_start(pl_gpu gpu, pl_timer timer);
 void pl_d3d12_timer_end(pl_gpu gpu, pl_timer timer);
 bool pl_d3d12_desc_acquire(pl_gpu gpu, D3D12_DESCRIPTOR_HEAP_TYPE type,
