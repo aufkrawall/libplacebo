@@ -876,13 +876,29 @@ PL_API bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *image
                                 const struct pl_frame *target,
                                 const struct pl_render_params *params);
 
+// Phases of `pl_render_image_prepare`:
+// - `PL_PREPARE_FULL`: run the whole per-frame pipeline (debanding, scaling,
+//   color management, tone mapping) into the frame cache.
+// - `PL_PREPARE_PRE`: only render the composite (debanding, chroma scaling,
+//   color decoding, peak histogram) into the renderer's pre-stage texture and
+//   remember the state. The expensive downscaling and tone mapping are
+//   deferred to `PL_PREPARE_POST`, so the per-call GPU time stays small
+//   enough to fit between two presents on swapchains with a small queue.
+// - `PL_PREPARE_POST`: resume the pre-rendered frame: downscale and tone map
+//   the pre-stage composite into the frame cache. Falls back to the full
+//   pipeline if no PRE stage exists for the frame.
+PL_API enum pl_prepare_phase {
+    PL_PREPARE_FULL = 0,
+    PL_PREPARE_PRE,
+    PL_PREPARE_POST,
+};
+
 // Pre-render the given frames into the renderer's internal frame cache,
 // without touching the target. This runs the expensive per-frame passes
-// (debanding, scaling, color management, tone mapping) ahead of time, so
-// that subsequent `pl_render_image_mix` calls only need to mix the cached
-// results - which is useful for keeping the per-present cost low on
-// swapchains with a small present queue. Frames that are already cached
-// (same signature, params, geometry and color space) are skipped. The
+// ahead of time, so that subsequent `pl_render_image_mix` calls only need to
+// mix the cached results - which is useful for keeping the per-present cost
+// low on swapchains with a small present queue. Frames that are already
+// cached (same signature, params, geometry and color space) are skipped. The
 // `target` is used for output geometry and color management, exactly like in
 // `pl_render_image_mix`; it may be a frame without any planes (only crop,
 // color and repr are required) in which case a temporary render target is
@@ -891,7 +907,8 @@ PL_API bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *image
 PL_API bool pl_render_image_prepare(pl_renderer rr,
                                     const struct pl_frame_mix *images,
                                     const struct pl_frame *target,
-                                    const struct pl_render_params *params);
+                                    const struct pl_render_params *params,
+                                    enum pl_prepare_phase phase);
 
 // Analog of `pl_frame_infer` corresponding to `pl_render_image_mix`. This
 // function will *not* mutate the frames contained in `mix`, and instead

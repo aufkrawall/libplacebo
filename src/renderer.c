@@ -37,6 +37,16 @@ struct cached_frame {
     int comps;
     bool evict; // for garbage collection
     bool keep;  // prepared ahead of time; do not evict before first use
+
+    // Pre-stage state for the split (ahead-of-time) prepare: the debanded /
+    // chroma-scaled composite at source resolution, rendered by the PRE phase
+    // and consumed by the POST phase (polar downscale + tone map into `tex`).
+    pl_tex pre_tex;
+    int pre_w, pre_h, pre_comps;
+    struct pl_color_space pre_color;
+    struct pl_color_repr pre_repr;
+    pl_rect2df pre_rect;
+    bool pre_ready;
 };
 
 struct sampler {
@@ -83,6 +93,12 @@ struct pl_renderer_t {
     PL_ARRAY(struct osd_vertex) osd_vertices;
     PL_ARRAY(uint32_t) osd_indices;
     struct pl_vertex_attrib osd_attribs[3];
+
+    // Dedicated pre-stage texture for the split (ahead-of-time) prepare:
+    // holds the debanded / chroma-scaled composite at source resolution
+    // between the PRE and POST phases. Not part of the FBO pool (its content
+    // must survive intervening passes).
+    pl_tex pre_tex;
 
     // Frame cache (for frame mixing / interpolation)
     PL_ARRAY(struct cached_frame) frames;
@@ -4197,7 +4213,8 @@ static struct params_info render_params_info(const struct pl_render_params *para
 // management, tone mapping) into its cached mixing texture. Shared by
 // `pl_render_image_mix` (lazy fill on first use) and
 // `pl_render_image_prepare` (ahead-of-time fill).
-static bool render_frame_cached(struct pass_state *pass,
+static bool render_frame_cached(enum pl_prepare_phase phase,
+                                struct pass_state *pass,
                                 const struct pl_frame *img,
                                 const struct pl_frame *ptarget,
                                 struct cached_frame *f,
@@ -4221,8 +4238,75 @@ static bool render_frame_cached(struct pass_state *pass,
 
     bool ok = false;
     pass_begin_frame(&inter_pass);
-    if (!(ok = pass_read_image(&inter_pass)))
-        goto error;
+
+    if (phase == PL_PREPARE_POST && (!f->pre_ready || !f->pre_tex))
+        phase = PL_PREPARE_FULL; // no PRE stage available; fall back
+
+    if (phase == PL_PREPARE_POST) {
+        // Resume from the PRE stage: the composite texture is already
+        // rendered; continue with the scaler and the tone map.
+        inter_pass.img = (struct img) {
+            .w = f->pre_w,
+            .h = f->pre_h,
+            .tex = f->pre_tex,
+            .rect = f->pre_rect,
+            .color = f->pre_color,
+            .repr = f->pre_repr,
+            .comps = f->pre_comps,
+        };
+        inter_pass.peak_early = true; // histogram was recorded+flushed in PRE
+    } else {
+        if (!(ok = pass_read_image(&inter_pass)))
+            goto error;
+
+        if (phase == PL_PREPARE_PRE) {
+            // Render the composite (deband/chroma scaling/color decode/peak)
+            // into the renderer's dedicated pre-stage texture and remember
+            // the state for the POST phase. The readback of the peak
+            // histogram (inside pass_read_image) only waited for the early
+            // histogram dispatch, so this stays well under a vsync.
+            pl_tex pre = rr->pre_tex;
+            if (!pre || pre->params.w != inter_pass.img.w ||
+                pre->params.h != inter_pass.img.h ||
+                pre->params.format != inter_pass.fbofmt[inter_pass.img.comps])
+            {
+                pl_tex_destroy(rr->gpu, &rr->pre_tex);
+                pre = rr->pre_tex = pl_tex_create(rr->gpu, pl_tex_params(
+                    .w = inter_pass.img.w,
+                    .h = inter_pass.img.h,
+                    .format = inter_pass.fbofmt[inter_pass.img.comps],
+                    .sampleable = true,
+                    .renderable = true,
+                    .storable = inter_pass.fbofmt[inter_pass.img.comps]->caps &
+                                PL_FMT_CAP_STORABLE,
+                ));
+            }
+            if (!pre)
+                goto error;
+
+            inter_pass.img.fmt = NULL;
+            ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
+                .shader = &inter_pass.img.sh,
+                .target = pre,
+            ));
+            if (!ok)
+                goto error;
+
+            inter_pass.img.sh = NULL;
+            inter_pass.img.tex = pre;
+            f->pre_tex = pre;
+            f->pre_w = inter_pass.img.w;
+            f->pre_h = inter_pass.img.h;
+            f->pre_comps = inter_pass.img.comps;
+            f->pre_color = inter_pass.img.color;
+            f->pre_repr = inter_pass.img.repr;
+            f->pre_rect = inter_pass.img.rect;
+            f->pre_ready = true;
+            f->params_hash = params_hash;
+            goto done;
+        }
+    }
+
     if (!(ok = pass_scale_main(&inter_pass)))
         goto error;
     pass_convert_colors(&inter_pass);
@@ -4271,6 +4355,7 @@ static bool render_frame_cached(struct pass_state *pass,
     f->comps = inter_pass.img.comps;
     f->profile = pass->target.profile;
 
+done:
 error:
     inter_pass.acquired.target = false; // don't release target
     pass_uninit(&inter_pass);
@@ -4492,8 +4577,8 @@ retry:
                 goto fallback;
             }
 
-            if (!render_frame_cached(&pass, img, ptarget, f, par_info.hash,
-                                     out_w, out_h))
+            if (!render_frame_cached(PL_PREPARE_FULL, &pass, img, ptarget, f,
+                                     par_info.hash, out_w, out_h))
                 goto fail;
         }
 
@@ -4633,7 +4718,8 @@ error: // for parameter validation failures
 
 bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
                              const struct pl_frame *ptarget,
-                             const struct pl_render_params *params)
+                             const struct pl_render_params *params,
+                             enum pl_prepare_phase phase)
 {
     if (!images->num_frames)
         return true;
@@ -4722,41 +4808,53 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
         // actually uses it (the mix clears the flag).
         f->keep = true;
 
-        // Reuse the entry if it is still valid for the current parameters,
-        // geometry and colorspace; otherwise re-render it. This mirrors the
-        // strict single-frame reuse semantics of `pl_render_image_mix`.
-        if (f->tex &&
-            f->tex->params.w == out_w && f->tex->params.h == out_h &&
-            pl_rect2d_eq(f->crop, img->crop) &&
-            f->params_hash == par_info.hash &&
-            pl_color_space_equal(&f->color, &target.color) &&
-            pl_icc_profile_equal(&f->profile, &target.profile))
-        {
-            continue;
+        enum pl_prepare_phase fphase = phase;
+        if (fphase == PL_PREPARE_PRE) {
+            // Reuse the pre-stage if it is still valid for the current
+            // parameters and source geometry.
+            const struct pl_plane *refp = &img->planes[frame_ref(img)];
+            if (f->pre_ready && f->pre_tex &&
+                f->params_hash == par_info.hash &&
+                f->pre_w == refp->texture->params.w &&
+                f->pre_h == refp->texture->params.h)
+                continue;
+        } else {
+            // Reuse the final cache entry if it is still valid for the
+            // current parameters, geometry and colorspace. This mirrors the
+            // strict single-frame reuse semantics of `pl_render_image_mix`.
+            if (f->tex &&
+                f->tex->params.w == out_w && f->tex->params.h == out_h &&
+                pl_rect2d_eq(f->crop, img->crop) &&
+                f->params_hash == par_info.hash &&
+                pl_color_space_equal(&f->color, &target.color) &&
+                pl_icc_profile_equal(&f->profile, &target.profile))
+                continue;
         }
 
-        if (!f->tex) {
+        if (fphase != PL_PREPARE_PRE && !f->tex) {
             if (PL_ARRAY_POP(rr->frame_fbos, &f->tex))
                 pl_tex_invalidate(rr->gpu, f->tex);
         }
 
-        bool ok = pl_tex_recreate(rr->gpu, &f->tex, pl_tex_params(
-            .w = out_w,
-            .h = out_h,
-            .format = pass.fbofmt[4],
-            .sampleable = true,
-            .renderable = true,
-            .blit_dst = pass.fbofmt[4]->caps & PL_FMT_CAP_BLITTABLE,
-            .storable = pass.fbofmt[4]->caps & PL_FMT_CAP_STORABLE,
-        ));
-        if (!ok) {
-            PL_ERR(rr, "Could not create intermediate texture for frame "
-                   "mixing.. disabling!");
-            rr->errors |= PL_RENDER_ERR_FRAME_MIXING;
-            goto fallback;
+        if (fphase != PL_PREPARE_PRE) {
+            bool ok = pl_tex_recreate(rr->gpu, &f->tex, pl_tex_params(
+                .w = out_w,
+                .h = out_h,
+                .format = pass.fbofmt[4],
+                .sampleable = true,
+                .renderable = true,
+                .blit_dst = pass.fbofmt[4]->caps & PL_FMT_CAP_BLITTABLE,
+                .storable = pass.fbofmt[4]->caps & PL_FMT_CAP_STORABLE,
+            ));
+            if (!ok) {
+                PL_ERR(rr, "Could not create intermediate texture for frame "
+                       "mixing.. disabling!");
+                rr->errors |= PL_RENDER_ERR_FRAME_MIXING;
+                goto fallback;
+            }
         }
 
-        if (!render_frame_cached(&pass, img, &target, f, par_info.hash,
+        if (!render_frame_cached(fphase, &pass, img, &target, f, par_info.hash,
                                  out_w, out_h))
             goto fail;
     }
