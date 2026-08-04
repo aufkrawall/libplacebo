@@ -135,7 +135,15 @@ pl_buf pl_d3d12_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
     buf->params.initial_data = NULL;
     struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
 
+    // Storable buffers live in a DEFAULT heap and cannot be persistently
+    // mapped. Clear the advertised flag in that case, so `buf->params
+    // .host_mapped` stays consistent with `buf->data` instead of promising a
+    // mapping that was never made.
     bool mapped = params->host_mapped && !params->storable;
+    if (params->host_mapped && !mapped) {
+        PL_DEBUG(gpu, "Ignoring host_mapped on a storable D3D12 buffer");
+        buf->params.host_mapped = false;
+    }
     size_t alignment = params->uniform && !params->format
                      ? D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT : 4;
     buf_p->alloc_size = PL_ALIGN2(params->size, alignment);
@@ -326,5 +334,8 @@ bool pl_d3d12_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
     if (FAILED(hr))
         return true;
     DWORD ms = timeout / 1000000u + !!(timeout % 1000000u);
-    return WaitForSingleObject(p->fence_event, ms) == WAIT_TIMEOUT;
+    WaitForSingleObject(p->fence_event, ms);
+    // `p->fence_event` is shared, so the wait may have consumed a signal from
+    // an abandoned registration. The fence value decides.
+    return ID3D12Fence_GetCompletedValue(p->fence) < buf_p->last_use;
 }

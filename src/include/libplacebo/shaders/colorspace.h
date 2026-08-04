@@ -237,8 +237,11 @@ PL_API bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
 // `pl_dispatch_compute`, with `scale` being the plane normalization
 // (`pl_color_repr_normalize`) and `luma` indicating a single-channel YCbCr
 // luma plane (replicated across RGB, as the luma coefficients sum to 1).
-// The shader must not already have a color input; it must be dispatched with
-// a grid covering the texture.
+// The shader must not already have a color input. It reads one texel per
+// invocation at `gl_GlobalInvocationID`, so it must be dispatched with a grid
+// of 16x16 groups that lies entirely inside the texture: partially covered
+// groups would sample clamped coordinates and fold duplicated edge texels
+// into the histogram.
 PL_API bool pl_shader_detect_peak_tex(pl_shader sh, pl_tex tex, float scale,
                                       bool luma, struct pl_color_space csp,
                                       pl_shader_obj *state,

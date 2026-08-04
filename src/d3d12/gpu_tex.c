@@ -555,6 +555,8 @@ void pl_d3d12_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
         pl_d3d12_transition_tex(gpu, params->dst,
                                 D3D12_RESOURCE_STATE_COPY_DEST);
         ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
+        if (!cmd)
+            return;
         D3D12_TEXTURE_COPY_LOCATION src = {
             .pResource = src_p->resource,
             .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -577,7 +579,7 @@ void pl_d3d12_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
     }
 }
 
-static bool make_footprint(pl_tex tex, const struct pl_tex_transfer_params *params,
+static void make_footprint(pl_tex tex, const struct pl_tex_transfer_params *params,
                            UINT64 offset,
                            D3D12_PLACED_SUBRESOURCE_FOOTPRINT *out,
                            UINT64 *out_size)
@@ -598,7 +600,6 @@ static bool make_footprint(pl_tex tex, const struct pl_tex_transfer_params *para
         },
     };
     *out_size = out->Offset + (UINT64) row_pitch * height * depth;
-    return true;
 }
 
 bool pl_d3d12_tex_upload(pl_gpu gpu,
@@ -903,5 +904,8 @@ bool pl_d3d12_tex_poll(pl_gpu gpu, pl_tex tex, uint64_t timeout)
         return true;
     DWORD ms = timeout / UINT64_C(1000000) +
                !!(timeout % UINT64_C(1000000));
-    return WaitForSingleObject(p->fence_event, ms) == WAIT_TIMEOUT;
+    WaitForSingleObject(p->fence_event, ms);
+    // `p->fence_event` is shared, so the wait may have consumed a signal from
+    // an abandoned registration. The fence value decides.
+    return ID3D12Fence_GetCompletedValue(p->fence) < tex_p->last_use;
 }

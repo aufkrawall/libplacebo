@@ -892,7 +892,10 @@ PL_API bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *image
 //   submitted before any POST/PRE work of this flip. The next POST phase
 //   consumes it, so its tone map uses the same frame's peak (zero delay)
 //   without blocking on a readback. No cache state is touched.
-PL_API enum pl_prepare_phase {
+// Note: no PL_API here. An export/visibility attribute on an enum definition
+// declares no symbol; MSVC warns (C4091) and GCC/clang warn under
+// -Wignored-attributes.
+enum pl_prepare_phase {
     PL_PREPARE_FULL = 0,
     PL_PREPARE_PRE,
     PL_PREPARE_POST,

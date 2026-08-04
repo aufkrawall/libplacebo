@@ -15,12 +15,24 @@ struct d3d12_swapchain {
     IDXGISwapChain3 *swapchain;
     HANDLE latency_event;
     pl_tex backbuffer;
+    // Wrapping a backbuffer creates two descriptor heaps plus their views, and
+    // destroying it defers four COM releases. The set of backbuffers only
+    // changes on ResizeBuffers, so keep the wrappers alive across frames
+    // instead of rebuilding them for every present.
+    pl_tex backbuffers[DXGI_MAX_SWAP_CHAIN_BUFFERS];
     DXGI_FORMAT format;
     DXGI_COLOR_SPACE_TYPE color_space;
     struct pl_color_space output_csp;
     bool tearing;
     int latency;
 };
+
+static void release_backbuffers(pl_swapchain sw)
+{
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    for (int i = 0; i < PL_ARRAY_SIZE(p->backbuffers); i++)
+        pl_tex_destroy(sw->gpu, &p->backbuffers[i]);
+}
 
 static bool check_color_space(struct d3d12_swapchain *p,
                               DXGI_COLOR_SPACE_TYPE color_space)
@@ -149,6 +161,9 @@ static bool resize_buffers(pl_swapchain sw, int width, int height,
     // ResizeBuffers requires every queue reference to the old backbuffers to
     // be retired first. Resize is rare and is the one deliberately blocking
     // swapchain operation.
+    // The cached wrappers reference the buffers that are about to be replaced.
+    release_backbuffers(sw);
+
     pl_clock_t start = pl_clock_now();
     pl_gpu_finish(sw->gpu);
     pl_log_cpu_time(sw->gpu->log, start, pl_clock_now(),
@@ -253,8 +268,9 @@ static void sw_destroy(pl_swapchain sw)
         pl_d3d12_hold_ex(sw->gpu, pl_d3d12_hold_params(
             .tex = p->backbuffer,
             .state = D3D12_RESOURCE_STATE_PRESENT));
-        pl_tex_destroy(sw->gpu, &p->backbuffer);
+        p->backbuffer = NULL;
     }
+    release_backbuffers(sw);
     pl_gpu_finish(sw->gpu);
     if (p->latency_event)
         CloseHandle(p->latency_event);
@@ -302,22 +318,29 @@ static bool sw_start_frame(pl_swapchain sw,
     }
 
     UINT index = IDXGISwapChain3_GetCurrentBackBufferIndex(p->swapchain);
-    ID3D12Resource *resource = NULL;
-    HRESULT hr = IDXGISwapChain3_GetBuffer(p->swapchain, index,
-        &IID_ID3D12Resource, (void **) &resource);
-    if (FAILED(hr)) {
-        pl_d3d12_after_error(p->ctx, hr);
+    if (index >= PL_ARRAY_SIZE(p->backbuffers))
         return false;
+
+    if (!p->backbuffers[index]) {
+        ID3D12Resource *resource = NULL;
+        HRESULT hr = IDXGISwapChain3_GetBuffer(p->swapchain, index,
+            &IID_ID3D12Resource, (void **) &resource);
+        if (FAILED(hr)) {
+            pl_d3d12_after_error(p->ctx, hr);
+            return false;
+        }
+        D3D12_RESOURCE_DESC desc = pl_d3d12_resource_desc(resource);
+        p->backbuffers[index] = pl_d3d12_wrap(sw->gpu, pl_d3d12_wrap_params(
+            .resource = resource,
+            .format = desc.Format,
+            .width = desc.Width,
+            .height = desc.Height));
+        ID3D12Resource_Release(resource);
+        if (!p->backbuffers[index])
+            return false;
     }
-    D3D12_RESOURCE_DESC desc = pl_d3d12_resource_desc(resource);
-    p->backbuffer = pl_d3d12_wrap(sw->gpu, pl_d3d12_wrap_params(
-        .resource = resource,
-        .format = desc.Format,
-        .width = desc.Width,
-        .height = desc.Height));
-    ID3D12Resource_Release(resource);
-    if (!p->backbuffer)
-        return false;
+
+    p->backbuffer = p->backbuffers[index];
     pl_d3d12_release_ex(sw->gpu, pl_d3d12_release_params(
         .tex = p->backbuffer,
         .state = D3D12_RESOURCE_STATE_PRESENT));
@@ -348,7 +371,9 @@ static bool sw_submit_frame(pl_swapchain sw)
     bool ok = pl_d3d12_hold_ex(sw->gpu, pl_d3d12_hold_params(
         .tex = p->backbuffer,
         .state = D3D12_RESOURCE_STATE_PRESENT));
-    pl_tex_destroy(sw->gpu, &p->backbuffer);
+    // The wrapper stays cached (and held) until this backbuffer index comes
+    // around again; only the "a frame is active" marker is cleared here.
+    p->backbuffer = NULL;
     return ok && !p->ctx->is_failed;
 }
 

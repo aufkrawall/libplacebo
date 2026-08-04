@@ -184,6 +184,102 @@ static void streaming_upload_rollover_test(pl_d3d12 d3d12)
     pl_gpu_finish(d3d12->gpu);
 }
 
+// The streaming page must be reused once the GPU has retired everything
+// written into it. Without that, `used` only grows and every fill discards
+// and reallocates the whole page.
+static void streaming_upload_reuse_test(pl_d3d12 d3d12)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(d3d12->gpu);
+    const uint32_t data = 0x0badf00d;
+    ID3D12Resource *first, *second;
+    size_t first_offset, second_offset;
+
+    REQUIRE(pl_d3d12_stream_upload(d3d12->gpu, &data, sizeof(data), 4,
+                                   &first, &first_offset));
+    // Give the page a fence and let the GPU retire it.
+    pl_d3d12_cmd_begin(d3d12->gpu);
+    pl_gpu_finish(d3d12->gpu);
+    REQUIRE(p->upload.used > 0);
+
+    REQUIRE(pl_d3d12_stream_upload(d3d12->gpu, &data, sizeof(data), 4,
+                                   &second, &second_offset));
+    REQUIRE(second == first);      // same page, not a fresh allocation
+    REQUIRE(second_offset == 0);   // rewound to the start
+    pl_gpu_finish(d3d12->gpu);
+}
+
+// `p->fence_event` is shared between the blocking wait and the timed
+// `*_poll` paths. A poll that times out leaves its registration armed, so a
+// later completion signals the auto-reset event with nobody waiting. Neither
+// the wait nor a subsequent poll may treat that stale signal as completion.
+static void shared_fence_event_test(pl_d3d12 d3d12)
+{
+    pl_gpu gpu = d3d12->gpu;
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = 4 * 1024 * 1024,
+        .host_writable = true,
+        .host_readable = true,
+    ));
+    REQUIRE(buf);
+
+    uint8_t *scratch = malloc(buf->params.size);
+    REQUIRE(scratch);
+    memset(scratch, 0xa5, buf->params.size);
+    pl_buf_write(gpu, buf, 0, scratch, buf->params.size);
+
+    // Poll with a tiny timeout. Whether or not it happens to complete in
+    // time, the registration may outlive the call.
+    pl_buf_poll(gpu, buf, 1);
+
+    // Now arm a fresh fence value and wait for it. If the stale registration
+    // were trusted, this would return before the GPU actually got there.
+    pl_buf_write(gpu, buf, 0, scratch, buf->params.size);
+    uint64_t target = pl_d3d12_cmd_submit(gpu);
+    pl_d3d12_wait_fence(gpu, target);
+    REQUIRE(ID3D12Fence_GetCompletedValue(p->fence) >= target);
+
+    // Same for the poll itself: a "not busy" result must mean the fence value
+    // was really reached.
+    if (!pl_buf_poll(gpu, buf, 1000000))
+        REQUIRE(ID3D12Fence_GetCompletedValue(p->fence) >= target);
+
+    free(scratch);
+    pl_buf_destroy(gpu, &buf);
+}
+
+// A compute pass using gl_NumWorkGroups gets its values from a constant
+// buffer view carved out of the streaming page. A CBV always describes a full
+// 256-byte block, so the upload has to reserve that much - otherwise the view
+// runs past the end of the page whenever the allocation lands near its end.
+static void num_workgroups_page_boundary_test(pl_d3d12 d3d12)
+{
+    pl_gpu gpu = d3d12->gpu;
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+
+    // Make sure a page exists, then leave less than one CBV block of room in
+    // it and request a num_workgroups-sized upload, exactly as bind_descriptors
+    // does.
+    const uint32_t seed = 0;
+    ID3D12Resource *res;
+    size_t offset;
+    REQUIRE(pl_d3d12_stream_upload(gpu, &seed, sizeof(seed), 4, &res, &offset));
+    REQUIRE(p->upload.resource);
+
+    p->upload.used = p->upload.size - 16;
+    const uint32_t groups[D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT /
+                          sizeof(uint32_t)] = {1, 1, 1, 0};
+    REQUIRE(pl_d3d12_stream_upload(gpu, groups, sizeof(groups),
+                                   D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
+                                   &res, &offset));
+    // Whether this rolled over to a new page or not, a whole CBV block must
+    // fit inside the resource starting at `offset`.
+    REQUIRE(offset + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT <=
+            p->upload.size);
+    pl_gpu_finish(gpu);
+}
+
 static void fence_interop_format(pl_d3d12 d3d12, DXGI_FORMAT resource_format,
                                  DXGI_FORMAT plane0, DXGI_FORMAT plane1)
 {
@@ -330,6 +426,9 @@ int main(void)
     gpu_shader_tests(d3d12->gpu);
     descriptor_arena_test(d3d12);
     streaming_upload_rollover_test(d3d12);
+    streaming_upload_reuse_test(d3d12);
+    num_workgroups_page_boundary_test(d3d12);
+    shared_fence_event_test(d3d12);
     fence_interop_test(d3d12);
     array_interop_test(d3d12);
     swapchain_test(d3d12);

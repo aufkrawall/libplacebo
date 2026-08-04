@@ -76,8 +76,22 @@ void pl_d3d12_wait_fence(pl_gpu gpu, uint64_t value)
     }
     for (;;) {
         DWORD wait = WaitForSingleObject(p->fence_event, 1000);
-        if (wait == WAIT_OBJECT_0)
-            break;
+        // The fence value is the authority, not the event. `p->fence_event` is
+        // shared with the timed `*_poll` paths, which abandon their
+        // registration on timeout; a later completion then signals the event
+        // with nobody waiting, and this wait would return immediately for a
+        // value the GPU has not reached yet.
+        if (wait == WAIT_OBJECT_0) {
+            if (completed_fence(p) >= value)
+                break;
+            hr = ID3D12Fence_SetEventOnCompletion(p->fence, value,
+                                                  p->fence_event);
+            if (FAILED(hr)) {
+                pl_d3d12_after_error(ctx, hr);
+                return;
+            }
+            continue;
+        }
         if (wait == WAIT_FAILED) {
             pl_d3d12_after_error(ctx, HRESULT_FROM_WIN32(GetLastError()));
             return;
@@ -396,6 +410,18 @@ bool pl_d3d12_stream_upload(pl_gpu gpu, const void *data, size_t size,
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct d3d12_ctx *ctx = p->ctx;
     struct d3d12_stream *s = &p->upload;
+
+    // Recycle the current page once the GPU has consumed everything written
+    // into it. Without this, `used` only ever grows and a long-running session
+    // discards and reallocates the whole page every time it fills up, even
+    // though the data in it was retired long ago.
+    if (s->resource && s->used && s->fence_value &&
+        s->fence_value <= completed_fence(p) && p->current_cmd < 0)
+    {
+        s->used = 0;
+        s->fence_value = 0;
+    }
+
     size_t start = PL_ALIGN2(s->used, PL_MAX(align, 1));
 
     if (!s->resource || start + size > s->size) {

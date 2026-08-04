@@ -1613,7 +1613,12 @@ bool pl_shader_detect_peak_tex(pl_shader sh, pl_tex tex, float scale, bool luma,
     // per-invocation position is derived from gl_GlobalInvocationID when this
     // shader is dispatched via `pl_dispatch_compute`, so this yields exactly
     // the values the fragment path would sample.
-    sh_desc(sh, (struct pl_shader_desc) {
+    //
+    // Note: `sh_desc` rewrites `desc.name` into a shader-private identifier
+    // and returns it, so the emitted GLSL must reference the returned ident.
+    // Spelling the descriptor's requested name literally would emit an
+    // undeclared symbol and fail to compile.
+    ident_t peak_tex = sh_desc(sh, (struct pl_shader_desc) {
         .desc = {
             .name   = "PeakTex",
             .type   = PL_DESC_SAMPLED_TEX,
@@ -1623,9 +1628,9 @@ bool pl_shader_detect_peak_tex(pl_shader sh, pl_tex tex, float scale, bool luma,
     });
 
     GLSL("vec2 peak_pos = (vec2(gl_GlobalInvocationID.xy) + 0.5) / \n"
-         "                vec2(textureSize(PeakTex, 0));          \n"
-         "vec4 color = vec4("$") * textureLod(PeakTex, peak_pos, 0.0); \n",
-         SH_FLOAT(scale));
+         "                vec2(textureSize("$", 0));               \n"
+         "vec4 color = vec4("$") * textureLod("$", peak_pos, 0.0); \n",
+         peak_tex, SH_FLOAT(scale), peak_tex);
     if (luma) {
         // YCbCr content: the luma plane alone carries the luminance. Since the
         // RGB->Y luma coefficients sum to 1, replicating the luma across all

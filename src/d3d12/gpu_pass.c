@@ -783,7 +783,13 @@ static bool bind_descriptors(pl_gpu gpu,
     }
 
     if (pass_p->num_workgroups_used) {
-        uint32_t groups[4] = {
+        // A CBV must be a multiple of the constant-buffer placement alignment
+        // and must lie entirely inside its resource, so reserve the full
+        // aligned size rather than just the four values. Uploading only
+        // `sizeof(groups)` could leave the view describing bytes past the end
+        // of the streaming page.
+        uint32_t groups[D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT /
+                        sizeof(uint32_t)] = {
             params->compute_groups[0], params->compute_groups[1],
             params->compute_groups[2], 0,
         };

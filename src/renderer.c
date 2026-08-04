@@ -37,6 +37,7 @@ struct cached_frame {
     int comps;
     bool evict; // for garbage collection
     bool keep;  // prepared ahead of time; do not evict before first use
+    int keep_age; // mix rounds survived on `keep` alone; bounds the protection
 
     // Pre-stage state for the split (ahead-of-time) prepare: the debanded /
     // chroma-scaled composite at source resolution, rendered by the PRE phase
@@ -52,6 +53,11 @@ struct cached_frame {
 struct sampler {
     pl_shader_obj upscaler_state;
     pl_shader_obj downscaler_state;
+    // Separate LUT state for the intermediate stages of a split polar
+    // downscale. Those stages run at a different scale ratio than the final
+    // one, so sharing a single sampler object would regenerate the polar
+    // filter (and re-upload its LUT) twice for every frame.
+    pl_shader_obj stage_state;
 };
 
 struct osd_vertex {
@@ -98,7 +104,26 @@ struct pl_renderer_t {
     // holds the debanded / chroma-scaled composite at source resolution
     // between the PRE and POST phases. Not part of the FBO pool (its content
     // must survive intervening passes).
+    //
+    // There is exactly one such texture, so it can only ever hold the
+    // composite of a single frame. `pre_owner` records whose composite that
+    // is; a cached frame's `pre_ready` is only meaningful while its signature
+    // still matches. Without this, a second PRE in the same flip would
+    // silently hand the newer frame's composite to the older frame's POST.
     pl_tex pre_tex;
+    uint64_t pre_owner;
+
+    // Signature of the frame whose HDR peak histogram was recorded by the
+    // most recent `PL_PREPARE_PEAK` phase, or 0 if none. The matching POST
+    // phase consumes it and skips the fused in-pipeline recording; any other
+    // frame must fall back to recording its own histogram.
+    uint64_t peak_sig;
+
+    // Scratch render target for `pl_render_image_prepare` when the caller
+    // supplies a target without planes. Kept across calls; recreating it per
+    // phase would allocate and free a full-size framebuffer several times
+    // per present.
+    pl_tex prepare_fbo;
 
     // Frame cache (for frame mixing / interpolation)
     PL_ARRAY(struct cached_frame) frames;
@@ -156,6 +181,7 @@ static void sampler_destroy(pl_renderer rr, struct sampler *sampler)
 {
     pl_shader_obj_destroy(&sampler->upscaler_state);
     pl_shader_obj_destroy(&sampler->downscaler_state);
+    pl_shader_obj_destroy(&sampler->stage_state);
 }
 
 static void renderer_uninit(pl_renderer rr)
@@ -171,6 +197,8 @@ static void renderer_uninit(pl_renderer rr)
     for (int i = 0; i < rr->frame_fbos.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frame_fbos.elem[i]);
     rr->frames.num = rr->frame_fbos.num = 0;
+    pl_tex_destroy(rr->gpu, &rr->pre_tex);
+    pl_tex_destroy(rr->gpu, &rr->prepare_fbo);
 
     // Free all shader resource objects
     pl_shader_obj_destroy(&rr->tone_map_state);
@@ -241,6 +269,10 @@ void pl_renderer_flush_cache(pl_renderer rr)
     for (int i = 0; i < rr->frames.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frames.elem[i].tex);
     rr->frames.num = 0;
+    // The cache entries that owned the pre-stage composite and the recorded
+    // peak histogram are gone; do not let a later frame inherit them.
+    rr->pre_owner = 0;
+    rr->peak_sig = 0;
 
     pl_reset_detected_peak(rr->tone_map_state);
 }
@@ -832,6 +864,13 @@ static void dispatch_sampler(struct pass_state *pass, pl_shader sh,
             bool first_stage = true;
             ok = true;
 
+            // The intermediate stages scale by a different ratio than the
+            // final one, so they need their own filter/LUT object; sharing
+            // `fparams.lut` would make each stage invalidate the other's
+            // generated filter once per frame.
+            struct pl_sample_filter_params sparams = fparams;
+            sparams.lut = &sampler->stage_state;
+
             while (ok) {
                 const float stage_src_w = fabsf(pl_rect_w(stage.rect));
                 const float stage_src_h = fabsf(pl_rect_h(stage.rect));
@@ -860,7 +899,7 @@ static void dispatch_sampler(struct pass_state *pass, pl_shader sh,
                          (int) stage_src_w, (int) stage_src_h,
                          next_w, next_h, final_w, final_h);
                 pl_shader tsh = pl_dispatch_begin(rr->dp);
-                ok = pl_shader_sample_polar(tsh, &stage, &fparams);
+                ok = pl_shader_sample_polar(tsh, &stage, &sparams);
                 if (!ok) {
                     pl_dispatch_abort(rr->dp, &tsh);
                     break;
@@ -1445,7 +1484,14 @@ static int frame_ref(const struct pl_frame *frame);
 // does not materially change the luminance percentiles, and for YCbCr content
 // sampling the luma plane alone yields the same luminance as the decoded
 // composite (the RGB->Y luma coefficients sum to 1).
-static void hdr_record_peak_next(struct pass_state *pass,
+//
+// Returns whether a histogram was actually recorded. A false result is not an
+// error: the caller leaves `rr->peak_sig` clear and the frame's POST phase
+// then records its own histogram through the fused `hdr_update_peak` path.
+// Note that this function deliberately never touches the smoothed peak state:
+// it runs once per flip in its own phase, so resetting here would repeatedly
+// wipe a peak that the fused fallback is still accumulating.
+static bool hdr_record_peak_next(struct pass_state *pass,
                                  const struct pl_frame *next)
 {
     const struct pl_render_params *params = pass->params;
@@ -1491,6 +1537,18 @@ static void hdr_record_peak_next(struct pass_state *pass,
     if (ptype != PLANE_LUMA && ptype != PLANE_RGB && ptype != PLANE_XYZ)
         goto cleanup;
 
+    // The kernel runs on a fixed 16x16 grid. Dispatch only the groups that lie
+    // fully inside the plane: a partial edge group would sample clamped
+    // coordinates and fold duplicated edge pixels into the histogram, biasing
+    // both the percentile and the work-group average. Dropping the <16 pixel
+    // border instead keeps every counted pixel counted exactly once. Planes
+    // smaller than one group have no fully covered group at all, so they stay
+    // on the fused path.
+    int groups_x = tex->params.w / 16;
+    int groups_y = tex->params.h / 16;
+    if (groups_x < 1 || groups_y < 1)
+        goto cleanup;
+
     struct pl_color_repr repr = image->repr;
     float scale = pl_color_repr_normalize(&repr);
 
@@ -1499,31 +1557,26 @@ static void hdr_record_peak_next(struct pass_state *pass,
                                         image->color, &rr->tone_map_state,
                                         params->peak_detect_params);
     if (!ok) {
-        PL_WARN(rr, "Failed creating HDR peak detection shader.. disabling");
-        rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
+        PL_WARN(rr, "Failed creating early HDR peak detection shader; "
+                "falling back to in-pipeline peak detection");
+        pl_dispatch_abort(rr->dp, &sh);
         goto cleanup;
     }
 
     ok = pl_dispatch_compute(rr->dp, pl_dispatch_compute_params(
         .shader = &sh,
-        .dispatch_size = {
-            (tex->params.w + 15) / 16,
-            (tex->params.h + 15) / 16,
-            1,
-        },
+        .dispatch_size = { groups_x, groups_y, 1 },
     ));
     if (!ok) {
-        PL_WARN(rr, "Failed dispatching early peak detection.. disabling");
-        rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
+        PL_WARN(rr, "Failed dispatching early peak detection; falling back to "
+                "in-pipeline peak detection");
         goto cleanup;
     }
 
-    return;
+    return true;
 
 cleanup:
-    // No peak detection required or supported, so clean up the state to avoid
-    // confusing it with later frames where peak detection is enabled again
-    pl_reset_detected_peak(rr->tone_map_state);
+    return false;
 }
 
 bool pl_renderer_get_hdr_metadata(pl_renderer rr,
@@ -4204,8 +4257,19 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
     bool ok = false;
     pass_begin_frame(&inter_pass);
 
-    if (phase == PL_PREPARE_POST && (!f->pre_ready || !f->pre_tex))
+    // The pre-stage texture is a single shared resource, so a cached frame's
+    // PRE result is only still present while it owns it. Anything else (a
+    // second PRE in the same flip, a texture recreated for new geometry) must
+    // fall back to the full pipeline rather than tone map a stale - or freed -
+    // composite.
+    if (phase == PL_PREPARE_POST &&
+        (!f->pre_ready || !f->pre_tex || f->pre_tex != rr->pre_tex ||
+         rr->pre_owner != f->signature))
+    {
+        f->pre_ready = false;
+        f->pre_tex = NULL;
         phase = PL_PREPARE_FULL; // no PRE stage available; fall back
+    }
 
     if (phase == PL_PREPARE_POST) {
         // Resume from the PRE stage: the composite texture is already
@@ -4219,11 +4283,15 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
             .repr = f->pre_repr,
             .comps = f->pre_comps,
         };
-        // The peak histogram for this frame was already recorded by the PEAK
-        // phase (raw source plane, one flip ahead), so skip the fused
-        // recording in pass_scale_main. The tone map below consumes that
-        // histogram - the same frame's peak, zero delay.
-        inter_pass.peak_early = true;
+        // If the PEAK phase recorded this frame's histogram from its raw
+        // source plane one flip ago, skip the fused recording in
+        // pass_scale_main and let the tone map below consume that histogram -
+        // the same frame's peak, zero delay. If the early dispatch did not
+        // run (unsupported content, or it failed), record here instead;
+        // otherwise peak detection would silently stop working.
+        inter_pass.peak_early = f->signature && rr->peak_sig == f->signature;
+        if (inter_pass.peak_early)
+            rr->peak_sig = 0;
     } else {
         if (!(ok = pass_read_image(&inter_pass)))
             goto error;
@@ -4239,6 +4307,13 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
                 pre->params.h != inter_pass.img.h ||
                 pre->params.format != inter_pass.fbofmt[inter_pass.img.comps])
             {
+                // Any cached frame still referencing the old texture loses its
+                // pre-stage along with it.
+                for (int i = 0; i < rr->frames.num; i++) {
+                    rr->frames.elem[i].pre_ready = false;
+                    rr->frames.elem[i].pre_tex = NULL;
+                }
+                rr->pre_owner = 0;
                 pl_tex_destroy(rr->gpu, &rr->pre_tex);
                 pre = rr->pre_tex = pl_tex_create(rr->gpu, pl_tex_params(
                     .w = inter_pass.img.w,
@@ -4263,6 +4338,7 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
 
             inter_pass.img.sh = NULL;
             inter_pass.img.tex = pre;
+            rr->pre_owner = f->signature;
             f->pre_tex = pre;
             f->pre_w = inter_pass.img.w;
             f->pre_h = inter_pass.img.h;
@@ -4272,7 +4348,7 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
             f->pre_rect = inter_pass.img.rect;
             f->pre_ready = true;
             f->params_hash = params_hash;
-            goto done;
+            goto out;
         }
     }
 
@@ -4324,8 +4400,8 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
     f->comps = inter_pass.img.comps;
     f->profile = pass->target.profile;
 
-done:
-error:
+error: // `ok` is false here; the success paths fall through to `out`
+out:
     inter_pass.acquired.target = false; // don't release target
     pass_uninit(&inter_pass);
     return ok;
@@ -4471,6 +4547,7 @@ retry:
                 f = &rr->frames.elem[j];
                 f->evict = false;
                 f->keep = false;
+                f->keep_age = 0;
                 break;
             }
         }
@@ -4560,10 +4637,21 @@ retry:
 
     // Evict the frames we *don't* need
     for (int i = 0; i < rr->frames.num; ) {
-        if (rr->frames.elem[i].evict && !rr->frames.elem[i].keep) {
+        struct cached_frame *f = &rr->frames.elem[i];
+        if (f->evict && f->keep) {
+            // Prepared ahead of time but not used by this mix. Keep it for a
+            // bounded number of rounds only: a frame that is never displayed
+            // (prepared just before a seek, say) must not pin a full-size
+            // texture for the rest of the session.
+            if (++f->keep_age > MAX_MIX_FRAMES)
+                f->keep = false;
+        }
+        if (f->evict && !f->keep) {
             PL_TRACE(rr, "Evicting frame with signature %llx from cache",
-                     (unsigned long long) rr->frames.elem[i].signature);
-            PL_ARRAY_APPEND(rr, rr->frame_fbos, rr->frames.elem[i].tex);
+                     (unsigned long long) f->signature);
+            if (rr->pre_owner == f->signature)
+                rr->pre_owner = 0;
+            PL_ARRAY_APPEND(rr, rr->frame_fbos, f->tex);
             PL_ARRAY_REMOVE_AT(rr->frames, i);
             continue;
         } else {
@@ -4698,56 +4786,74 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
     pl_dispatch_mark_dynamic(rr->dp, params->dynamic_constants);
 
     require(images->num_frames >= 1);
+    require(images->signatures);
     require(images->vsync_duration > 0.0);
     for (int i = 0; i < images->num_frames - 1; i++)
         require(images->timestamps[i] <= images->timestamps[i+1]);
 
     // The per-frame passes only need the target for its geometry and color
-    // management. If the caller supplied a target without planes, create a
-    // temporary render target of the crop size; nothing is ever rendered
-    // into it.
+    // management. If the caller supplied a target without planes, supply a
+    // scratch render target of the crop size; nothing is ever rendered into
+    // it. It is cached on the renderer: this runs several times per present,
+    // and allocating plus freeing a full-size framebuffer each time is a
+    // significant chunk of the present budget at high resolutions.
     struct pl_frame target = *ptarget;
-    pl_tex tmp = NULL;
     if (!target.num_planes && pl_rect_w(target.crop) > 0 &&
         pl_rect_h(target.crop) > 0)
     {
-        pl_fmt fmt = pl_find_fmt(rr->gpu, PL_FMT_FLOAT, 4, 16, 0,
-                                 PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
-        if (!fmt)
-            fmt = pl_find_fmt(rr->gpu, PL_FMT_UNORM, 4, 16, 0,
-                              PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
-        tmp = pl_tex_create(rr->gpu, pl_tex_params(
-            .w = (int) pl_rect_w(target.crop),
-            .h = (int) pl_rect_h(target.crop),
-            .format = fmt,
-            .sampleable = true,
-            .renderable = true,
-        ));
-        if (!tmp)
+        int tw = (int) pl_rect_w(target.crop);
+        int th = (int) pl_rect_h(target.crop);
+        if (!rr->prepare_fbo || rr->prepare_fbo->params.w != tw ||
+            rr->prepare_fbo->params.h != th)
         {
-            PL_ERR(rr, "Could not create temporary prepare target!");
+            pl_fmt fmt = pl_find_fmt(rr->gpu, PL_FMT_FLOAT, 4, 16, 0,
+                                     PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
+            if (!fmt)
+                fmt = pl_find_fmt(rr->gpu, PL_FMT_UNORM, 4, 16, 0,
+                                  PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
+            pl_tex_destroy(rr->gpu, &rr->prepare_fbo);
+            rr->prepare_fbo = pl_tex_create(rr->gpu, pl_tex_params(
+                .w = tw,
+                .h = th,
+                .format = fmt,
+                .sampleable = true,
+                .renderable = true,
+            ));
+        }
+        if (!rr->prepare_fbo)
+        {
+            PL_ERR(rr, "Could not create scratch prepare target!");
             goto error;
         }
         target = *ptarget;
         target.planes[0] = (struct pl_plane) {
-            .texture = tmp,
+            .texture = rr->prepare_fbo,
             .components = 4,
         };
         target.num_planes = 1;
     }
 
-    const struct pl_frame *refimg = pl_frame_mix_nearest(images);
+    // The PEAK phase reads the source planes directly, so unlike the cache
+    // fill phases it needs the reference frame acquired. It also always works
+    // on the earliest frame in the mix rather than the nearest one.
+    const bool peak_phase = phase == PL_PREPARE_PEAK;
+    const struct pl_frame *refimg = peak_phase ? images->frames[0]
+                                               : pl_frame_mix_nearest(images);
     struct pass_state pass = {
         .rr = rr,
         .params = params,
         .image = *refimg,
         .target = target,
-        .info.stage = PL_RENDER_STAGE_BLEND,
+        // The histogram is per-frame work, like the other prepare phases;
+        // accounting it as BLEND would overwrite the stats of the actual
+        // present's mix.
+        .info.stage = peak_phase ? PL_RENDER_STAGE_FRAME
+                                 : PL_RENDER_STAGE_BLEND,
     };
 
     if (rr->errors & PL_RENDER_ERR_FRAME_MIXING)
         goto fallback;
-    if (!pass_init(&pass, false))
+    if (!pass_init(&pass, peak_phase))
         goto fallback;
 
     int out_w = abs(pl_rect_w(pass.dst_rect)),
@@ -4755,18 +4861,30 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
     if (!out_w || !out_h)
         goto fallback;
 
-    if (phase == PL_PREPARE_PEAK) {
+    if (peak_phase) {
         // Record the peak histogram for the earliest frame in the mix in an
         // early compute dispatch, submitted before any POST/PRE work of this
-        // flip. The next POST phase consumes it, so its tone map uses the
-        // same frame's peak (zero delay) without any blocking readback.
-        hdr_record_peak_next(&pass, images->frames[0]);
+        // flip. The matching POST phase consumes it, so its tone map uses the
+        // same frame's peak (zero delay) without any blocking readback. If
+        // no histogram was recorded, leave `peak_sig` clear so that POST
+        // falls back to the fused in-pipeline recording.
+        //
+        // pass_begin_frame() is mandatory before any dispatch: it is what
+        // points the renderer's dispatch info callback at *this* pass. The
+        // pointer installed by a previous pass dangles once that pass has
+        // been uninited, so dispatching without it crashes in info_callback.
+        pass_begin_frame(&pass);
+        rr->peak_sig = hdr_record_peak_next(&pass, &pass.image)
+                     ? images->signatures[0] : 0;
         pass_uninit(&pass);
-        pl_tex_destroy(rr->gpu, &tmp);
         return true;
     }
 
-    for (int i = 0; i < images->num_frames; i++) {
+    // The pre-stage composite lives in a single shared texture, so only one
+    // frame per call can hold it. Preparing more would leave every earlier
+    // entry pointing at the last frame's composite.
+    int num_frames = phase == PL_PREPARE_PRE ? 1 : images->num_frames;
+    for (int i = 0; i < num_frames; i++) {
         uint64_t sig = images->signatures[i];
         const struct pl_frame *img = images->frames[i];
 
@@ -4785,15 +4903,20 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
             *f = (struct cached_frame) { .signature = sig };
         }
         // Protect the entry from garbage collection until the first mix call
-        // actually uses it (the mix clears the flag).
+        // actually uses it (the mix clears the flag), but only for a bounded
+        // number of mix rounds so a frame that is never displayed (e.g. it
+        // was prepared right before a seek) cannot pin its texture forever.
         f->keep = true;
+        f->keep_age = 0;
 
         enum pl_prepare_phase fphase = phase;
         if (fphase == PL_PREPARE_PRE) {
             // Reuse the pre-stage if it is still valid for the current
-            // parameters and source geometry.
+            // parameters and source geometry - and if this frame still owns
+            // the shared pre-stage texture.
             const struct pl_plane *refp = &img->planes[frame_ref(img)];
-            if (f->pre_ready && f->pre_tex &&
+            if (f->pre_ready && f->pre_tex && f->pre_tex == rr->pre_tex &&
+                rr->pre_owner == sig &&
                 f->params_hash == par_info.hash &&
                 f->pre_w == refp->texture->params.w &&
                 f->pre_h == refp->texture->params.h)
@@ -4840,14 +4963,12 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
     }
 
     pass_uninit(&pass);
-    pl_tex_destroy(rr->gpu, &tmp);
     return true;
 
 fail:
     pass_uninit(&pass);
     // fall through
 fallback:
-    pl_tex_destroy(rr->gpu, &tmp);
     return false;
 
 error: // for parameter validation failures
