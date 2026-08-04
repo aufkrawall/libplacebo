@@ -261,7 +261,7 @@ void pl_renderer_load(pl_renderer rr, const uint8_t *cache)
     pl_cache_load(pl_gpu_cache(rr->gpu), cache, SIZE_MAX);
 }
 
-void pl_renderer_flush_cache(pl_renderer rr)
+void pl_renderer_flush_frames(pl_renderer rr)
 {
     if (!rr)
         return;
@@ -273,7 +273,11 @@ void pl_renderer_flush_cache(pl_renderer rr)
     // peak histogram are gone; do not let a later frame inherit them.
     rr->pre_owner = 0;
     rr->peak_sig = 0;
+}
 
+void pl_renderer_flush_cache(pl_renderer rr)
+{
+    pl_renderer_flush_frames(rr);
     pl_reset_detected_peak(rr->tone_map_state);
 }
 
@@ -1452,7 +1456,11 @@ static void hdr_update_peak(struct pass_state *pass)
     // requested via `allow_delayed` (and only when FBOs exist at all).
     pass->need_peak_fbo = !params->peak_detect_params->allow_delayed &&
                           !!pass->fbofmt[4];
-    pass->peak_detect_pending = true;
+    // Only the FBO indirection guarantees that the recording shader is
+    // dispatched before the tone map is built. Without it the histogram is
+    // still part of an open shader, and flushing it would arm a buffer that no
+    // dispatch has touched yet.
+    pass->peak_detect_pending = pass->need_peak_fbo;
     return;
 
 cleanup:
@@ -1573,6 +1581,9 @@ static bool hdr_record_peak_next(struct pass_state *pass,
         goto cleanup;
     }
 
+    // The histogram is recorded and submitted; hand it to the readback path so
+    // the matching POST phase (one flip later) can consume it.
+    pl_peak_detect_flush(rr->gpu, rr->tone_map_state);
     return true;
 
 cleanup:

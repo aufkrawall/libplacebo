@@ -771,6 +771,12 @@ PL_API void pl_renderer_flush_cache(pl_renderer rr);
 // Resources will be recreated as needed on subsequent use.
 PL_API void pl_renderer_reset(pl_renderer rr);
 
+// Like `pl_renderer_flush_cache`, but keeps the detected HDR peak. Use this
+// when the frame cache has to be dropped for a reason unrelated to the content
+// itself (e.g. changed rendering options): the detected peak is still valid for
+// the frames that follow, and discarding it would make the tone curve jump.
+PL_API void pl_renderer_flush_frames(pl_renderer rr);
+
 // Mirrors `pl_get_detected_hdr_metadata`, giving you the current internal peak
 // detection HDR metadata (when peak detection is active). Returns false if no
 // information is available (e.g. not HDR source, peak detection disabled).

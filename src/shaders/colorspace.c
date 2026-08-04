@@ -19,6 +19,7 @@
 
 #include "cache.h"
 #include "colorspace.h"
+#include "pl_clock.h"
 #include "shaders.h"
 
 #include <libplacebo/shaders/colorspace.h>
@@ -1044,7 +1045,10 @@ static bool peak_detect_params_eq(const struct pl_peak_detect_params *a,
            a->scene_threshold_low  == b->scene_threshold_low  &&
            a->scene_threshold_high == b->scene_threshold_high &&
            a->percentile           == b->percentile;
-    // don't compare `allow_delayed` because it doesn't change measurement
+    // don't compare `allow_delayed` because it doesn't change measurement,
+    // and don't compare the rate limits or `scene_cut_spatial` either: those
+    // only shape how measurements are integrated, so discarding the state for
+    // them would produce exactly the brightness jump they exist to prevent
 }
 
 enum {
@@ -1072,6 +1076,14 @@ enum {
     HIST_BIAS   = 1 << (HIST_BITS - 1),
     HIST_BINS   = (1 << HIST_BITS) - HIST_BIAS,
 
+    // Resolution of the coarse spatial luminance signature used for scene cut
+    // detection. Each work group adds its own mean to exactly one block, so
+    // this costs two extra global atomics per work group, and the readback
+    // grows by a negligible amount. 8x8 is enough to tell two shots apart
+    // while staying insensitive to motion inside a shot.
+    SIG_GRID    = 8,
+    SIG_BLOCKS  = SIG_GRID * SIG_GRID,
+
     // Convert from histogram bin to (starting) PQ value
 #define HIST_PQ(bin) (((bin) + HIST_BIAS) << (PQ_BITS - HIST_BITS))
 };
@@ -1086,6 +1098,8 @@ struct peak_buf_data {
     unsigned frame_max_pq[SLICES];   // maximum PQ Y value among these WGs (PQ_BITS)
     unsigned frame_sum_lin[SLICES];  // sum of linear maxRGB means (LIN_BITS)
     unsigned frame_max_rgb[SLICES];  // maximum linear maxRGB (LIN_BITS)
+    unsigned frame_blocks[SIG_BLOCKS];   // sum of WG mean PQ per signature block
+    unsigned frame_block_wgs[SIG_BLOCKS];// number of WGs per signature block
     unsigned frame_hist[SLICES][HIST_BINS]; // always allocated, conditionally used
 };
 
@@ -1111,6 +1125,8 @@ static const struct pl_buffer_var peak_buf_vars[] = {
     VAR(frame_max_pq),
     VAR(frame_sum_lin),
     VAR(frame_max_rgb),
+    VAR(frame_blocks),
+    VAR(frame_block_wgs),
     VAR(frame_hist),
 #undef VAR
 };
@@ -1132,6 +1148,8 @@ struct sh_color_map_obj {
     struct {
         struct pl_peak_detect_params params;    // currently active parameters
         pl_buf buf;                             // pending peak detection buffer
+        bool buf_armed;                         // `buf`'s dispatch was submitted
+        bool prime_waited;                      // already blocked once (see below)
         pl_buf readback;                        // readback buffer (fallback)
         float avg_pq;                           // current (smoothed) values
         float max_pq;
@@ -1141,6 +1159,10 @@ struct sh_color_map_obj {
         float scene_max_pq;                     // scene peak light level in PQ
                                                 // (maximum of maxRGB), in PQ
         float max_y_pq;                         // maximum PQ luminance
+        pl_clock_t last_update;                 // time of the last measurement
+        float sig[SIG_BLOCKS];                  // last spatial signature
+        bool has_sig;
+        float cut_hold;                         // scene cut refractory time (s)
     } peak;
 };
 
@@ -1222,21 +1244,213 @@ static float measure_peak(const struct peak_buf_data *data, float percentile,
     pl_unreachable();
 }
 
+// Minimum spatial deviation (in PQ) for the block signature to carry usable
+// structure. Below this the frame is essentially flat (a black frame, a solid
+// title card), and normalizing it would amplify pure noise into a signature.
+#define SIG_MIN_DEV 1e-3f
+
+// Time after a scene cut during which no further cut may be detected. Without
+// it, content that alternates between two very different brightness levels
+// several times per second (strobes, lightning, muzzle flashes) could snap the
+// tone curve on every alternation. Inside the window the regular rate limit
+// applies, which is imperceptible by construction.
+#define SIG_CUT_HOLD 0.2f
+
+// Quantization of the peak values handed to the tone mapper. One step is far
+// below the visible threshold, but it means that a value which is not really
+// changing produces bit-identical tone mapping parameters, which in turn keeps
+// the tone-mapping LUT from being regenerated and re-uploaded every frame.
+#define PEAK_QUANT 1024.0f
+
+static inline float quantize_pq(float x)
+{
+    // Values below a single step are passed through unchanged: they carry the
+    // black frame signal (PL_COLOR_HDR_BLACK), and rounding that to zero would
+    // read downstream as "no dynamic metadata at all".
+    if (x <= 1.0f / PEAK_QUANT)
+        return x;
+    return roundf(x * PEAK_QUANT) / PEAK_QUANT;
+}
+
+// Compute the frame's normalized spatial luminance signature. Normalizing by
+// the frame's own mean and mean absolute deviation makes the result invariant
+// to the overall brightness *and* contrast of the frame, so it only describes
+// where the light is, not how much of it there is. Returns false if the frame
+// carries no usable spatial structure.
+static bool measure_signature(const struct peak_buf_data *data,
+                              float out[SIG_BLOCKS])
+{
+    float blocks[SIG_BLOCKS], mean = 0.0f;
+    for (int i = 0; i < SIG_BLOCKS; i++) {
+        if (!data->frame_block_wgs[i])
+            return false; // no work group covered this block
+        blocks[i] = (float) data->frame_blocks[i] /
+                    (data->frame_block_wgs[i] * (float) PQ_MAX);
+        mean += blocks[i];
+    }
+    mean /= SIG_BLOCKS;
+
+    float dev = 0.0f;
+    for (int i = 0; i < SIG_BLOCKS; i++)
+        dev += fabsf(blocks[i] - mean);
+    dev /= SIG_BLOCKS;
+    if (dev < SIG_MIN_DEV)
+        return false;
+
+    for (int i = 0; i < SIG_BLOCKS; i++)
+        out[i] = (blocks[i] - mean) / dev;
+    return true;
+}
+
+static float signature_distance(const float a[SIG_BLOCKS],
+                                const float b[SIG_BLOCKS])
+{
+    float dist = 0.0f;
+    for (int i = 0; i < SIG_BLOCKS; i++)
+        dist += fabsf(a[i] - b[i]);
+    return dist / SIG_BLOCKS;
+}
+
+// Move `state` towards `target` by at most one IIR step, with an
+// imperceptibility dead zone and a hard bound on the rate of change. Both are
+// what keep the tone curve from following the source's own brightness
+// modulation: below `dead` nothing happens at all, and above it the value can
+// still only move by `rise`/`fall` per second.
+static float peak_approach(float state, float target, float coeff, float dead,
+                           float rise, float fall, float dt)
+{
+    const float delta = target - state;
+    const float adelta = fabsf(delta);
+    if (dead > 0.0f) {
+        // Fade the response in over the upper half of the dead zone, so that
+        // there is no discontinuity at the threshold itself.
+        coeff *= pl_smoothstep(0.5f * dead, dead, adelta);
+        if (coeff <= 0.0f)
+            return state;
+    }
+
+    float step = coeff * delta;
+    const float limit = (delta > 0.0f ? rise : fall) * dt;
+    if (limit > 0.0f)
+        step = PL_CLAMP(step, -limit, limit);
+    return state + step;
+}
+
+// Integrate one measurement into the smoothed peak state. `bias` is the
+// fraction of the frame that carried any light at all, `sig_dist` the spatial
+// distance to the previous measured frame (negative if unknown), `dt` the time
+// since the previous measurement in seconds (0 if unknown).
+static void peak_state_update(pl_gpu gpu, struct sh_color_map_obj *obj,
+                              float avg_pq, float max_pq,
+                              float scene_avg_pq, float scene_max_pq, float max_y_pq,
+                              float bias, float sig_dist, float dt)
+{
+    const struct pl_peak_detect_params *params = &obj->peak.params;
+    const float log10_pq = 1e-2f; // experimentally determined approximate
+
+    if (!obj->peak.avg_pq) {
+        // No state yet: adopt the measurement as-is, so the very first frame
+        // of a new scene is already mapped correctly.
+        obj->peak.avg_pq = avg_pq;
+        obj->peak.max_pq = max_pq;
+        obj->peak.scene_avg_pq = scene_avg_pq;
+        obj->peak.scene_max_pq = scene_max_pq;
+        obj->peak.max_y_pq = max_y_pq;
+        PL_DEBUG(gpu, "Peak detection primed: avg %.4f, max %.4f (PQ)",
+                 avg_pq, max_pq);
+        return;
+    }
+
+    // Ignore small deviations from existing peak (rounding error)
+    static const float epsilon = 1.0f / PQ_MAX;
+    if (fabsf(avg_pq - obj->peak.avg_pq) < epsilon)
+        avg_pq = obj->peak.avg_pq;
+    if (fabsf(max_pq - obj->peak.max_pq) < epsilon)
+        max_pq = obj->peak.max_pq;
+    if (fabsf(scene_avg_pq - obj->peak.scene_avg_pq) < epsilon)
+        scene_avg_pq = obj->peak.scene_avg_pq;
+    if (fabsf(scene_max_pq - obj->peak.scene_max_pq) < epsilon)
+        scene_max_pq = obj->peak.scene_max_pq;
+    if (fabsf(max_y_pq - obj->peak.max_y_pq) < epsilon)
+        max_y_pq = obj->peak.max_y_pq;
+
+    // Scene cut detection. A brightness jump alone is not enough: a flash, an
+    // explosion or a fade also jumps, and snapping the tone curve for those is
+    // precisely what makes dynamic tone mapping pulsate. The jump is only
+    // accepted as a cut if the frame's spatial signature says a different
+    // image is on screen (or if no signature is available at all, in which
+    // case the brightness criterion is all we have).
+    const float thresh_high = params->scene_threshold_high * log10_pq;
+    const float delta = bias * fabsf(avg_pq - obj->peak.avg_pq);
+    if (thresh_high > 0 && delta > thresh_high && !obj->peak.cut_hold &&
+        (sig_dist < 0 || sig_dist > params->scene_cut_spatial))
+    {
+        PL_DEBUG(gpu, "Peak detection scene cut: avg %.4f -> %.4f, "
+                 "max %.4f -> %.4f (PQ), spatial %.3f",
+                 obj->peak.avg_pq, avg_pq, obj->peak.max_pq, max_pq, sig_dist);
+        obj->peak.avg_pq = avg_pq;
+        obj->peak.max_pq = max_pq;
+        obj->peak.scene_avg_pq = scene_avg_pq;
+        obj->peak.scene_max_pq = scene_max_pq;
+        obj->peak.max_y_pq = max_y_pq;
+        obj->peak.cut_hold = SIG_CUT_HOLD;
+        return;
+    }
+
+    // Inside a shot: low-pass filter the detected values, bounded by a dead
+    // zone and a maximum rate of change.
+    const float coeff = iir_coeff(params->smoothing_period);
+    const float dead  = params->scene_threshold_low * log10_pq;
+    const float rise  = params->rise_rate * log10_pq;
+    const float fall  = params->fall_rate * log10_pq;
+    obj->peak.avg_pq = peak_approach(obj->peak.avg_pq, avg_pq, coeff, dead,
+                                     rise, fall, dt);
+    obj->peak.max_pq = peak_approach(obj->peak.max_pq, max_pq, coeff, dead,
+                                     rise, fall, dt);
+    obj->peak.scene_avg_pq = peak_approach(obj->peak.scene_avg_pq, scene_avg_pq,
+                                           coeff, dead, rise, fall, dt);
+    obj->peak.scene_max_pq = peak_approach(obj->peak.scene_max_pq, scene_max_pq,
+                                           coeff, dead, rise, fall, dt);
+    obj->peak.max_y_pq = peak_approach(obj->peak.max_y_pq, max_y_pq, coeff,
+                                       dead, rise, fall, dt);
+}
+
 // Try to consume the histogram recorded by the most recent
-// `pl_shader_detect_peak` call and update the smoothed peak state. Never
-// blocks: the readback is only performed once `pl_buf_poll` reports the
-// buffer ready; otherwise the buffer is left in flight for a later call
-// (e.g. the next rendered frame) or dropped by the next recording. Returns
-// true if the buffer was consumed (whether or not the peak state changed),
-// false if it is still in flight.
+// `pl_shader_detect_peak` call and update the smoothed peak state. Only blocks
+// when there is no peak state at all yet (see below); otherwise the readback
+// is only performed once `pl_buf_poll` reports the buffer ready and the buffer
+// is left in flight for a later call (e.g. the next rendered frame) or dropped
+// by the next recording. Returns true if the buffer was consumed (whether or
+// not the peak state changed), false if it is still in flight.
 static bool peak_buf_poll_update(pl_gpu gpu, struct sh_color_map_obj *obj)
 {
     const struct pl_peak_detect_params *params = &obj->peak.params;
     if (!obj->peak.buf)
         return true;
+    if (!obj->peak.buf_armed)
+        return false; // recorded, but its dispatch has not been submitted yet
 
-    if (pl_buf_poll(gpu, obj->peak.buf, 0))
+    // The first measurement after a reset (playback start, seek, source
+    // change) decides how the frame that is being tone mapped right now is
+    // displayed. Everything else would show one or more frames mapped from
+    // static metadata and then snap to the measured peak, which is exactly the
+    // brightness jump peak detection is supposed to avoid. So this one time,
+    // wait for the histogram - it belongs to an already submitted dispatch, so
+    // the wait is bounded by that one compute pass and never recurs while the
+    // state stays valid.
+    //
+    // Wait at most once per reset. Should that histogram carry no data after
+    // all, the state stays empty, and repeating the wait for every frame would
+    // turn a silent measurement failure into a permanent pipeline stall.
+    const bool prime = !obj->peak.avg_pq && !obj->peak.prime_waited;
+    obj->peak.prime_waited |= prime;
+    const pl_clock_t wait_start = pl_clock_now();
+    if (pl_buf_poll(gpu, obj->peak.buf, prime ? UINT64_MAX : 0))
         return false; // buffer still in flight; keep it for a later call
+    if (prime) {
+        PL_DEBUG(gpu, "Peak detection: waited %.2f ms for the first histogram",
+                 pl_clock_diff(pl_clock_now(), wait_start) * 1e3);
+    }
 
     bool ok;
     struct peak_buf_data data = {0};
@@ -1246,6 +1460,7 @@ static bool peak_buf_poll_update(pl_gpu gpu, struct sh_color_map_obj *obj)
     } else {
         ok = pl_buf_read(gpu, obj->peak.buf, 0, &data, sizeof(data));
     }
+    obj->peak.buf_armed = false;
     if (ok && data.frame_wg_count[0] > 0) {
         // Peak detection completed successfully
         pl_buf_destroy(gpu, &obj->peak.buf);
@@ -1288,69 +1503,57 @@ static bool peak_buf_poll_update(pl_gpu gpu, struct sh_color_map_obj *obj)
         avg_pq = max_pq = scene_avg_pq = scene_max_pq = max_y_pq = PL_COLOR_HDR_BLACK;
     }
 
-    if (!obj->peak.avg_pq) {
-        // Set the initial value accordingly if it contains no data
-        obj->peak.avg_pq = avg_pq;
-        obj->peak.max_pq = max_pq;
-        obj->peak.scene_avg_pq = scene_avg_pq;
-        obj->peak.scene_max_pq = scene_max_pq;
-        obj->peak.max_y_pq = max_y_pq;
-    } else {
-        // Ignore small deviations from existing peak (rounding error)
-        static const float epsilon = 1.0f / PQ_MAX;
-        if (fabsf(avg_pq - obj->peak.avg_pq) < epsilon)
-            avg_pq = obj->peak.avg_pq;
-        if (fabsf(max_pq - obj->peak.max_pq) < epsilon)
-            max_pq = obj->peak.max_pq;
-        if (fabsf(scene_avg_pq - obj->peak.scene_avg_pq) < epsilon)
-            scene_avg_pq = obj->peak.scene_avg_pq;
-        if (fabsf(scene_max_pq - obj->peak.scene_max_pq) < epsilon)
-            scene_max_pq = obj->peak.scene_max_pq;
-        if (fabsf(max_y_pq - obj->peak.max_y_pq) < epsilon)
-            max_y_pq = obj->peak.max_y_pq;
-    }
+    // Elapsed wall-clock time since the previous measurement. The rate limits
+    // below are per second, so they behave identically no matter what frame
+    // rate the source runs at, and stay correct if measurements are skipped.
+    // Clamped so that a paused or stalled player cannot turn into an unbounded
+    // step, and so that a zero delta cannot freeze the state.
+    const pl_clock_t now = pl_clock_now();
+    float dt = 0.0f;
+    if (obj->peak.last_update)
+        dt = PL_CLAMP(pl_clock_diff(now, obj->peak.last_update), 1e-3f, 1.0f);
+    obj->peak.last_update = now;
+    if (obj->peak.cut_hold > 0.0f)
+        obj->peak.cut_hold = PL_MAX(obj->peak.cut_hold - dt, 0.0f);
 
-    // Use an IIR low-pass filter to smooth out the detected values
-    const float coeff = iir_coeff(params->smoothing_period);
-    obj->peak.avg_pq += coeff * (avg_pq - obj->peak.avg_pq);
-    obj->peak.max_pq += coeff * (max_pq - obj->peak.max_pq);
-    obj->peak.scene_avg_pq += coeff * (scene_avg_pq - obj->peak.scene_avg_pq);
-    obj->peak.scene_max_pq += coeff * (scene_max_pq - obj->peak.scene_max_pq);
-    obj->peak.max_y_pq += coeff * (max_y_pq - obj->peak.max_y_pq);
+    float sig[SIG_BLOCKS];
+    const bool has_sig = params->scene_cut_spatial > 0 &&
+                         measure_signature(&data, sig);
+    float sig_dist = -1.0f;
+    if (has_sig && obj->peak.has_sig)
+        sig_dist = signature_distance(sig, obj->peak.sig);
 
-    // Scene change hysteresis
-    if (params->scene_threshold_low > 0 && params->scene_threshold_high > 0) {
-        const float log10_pq = 1e-2f; // experimentally determined approximate
-        const float thresh_low = params->scene_threshold_low * log10_pq;
-        const float thresh_high = params->scene_threshold_high * log10_pq;
-        const float bias = (float) frame_wg_active / frame_wg_count;
-        const float delta = bias * fabsf(avg_pq - obj->peak.avg_pq);
-        const float mix_coeff = pl_smoothstep(thresh_low, thresh_high, delta);
-        obj->peak.avg_pq = PL_MIX(obj->peak.avg_pq, avg_pq, mix_coeff);
-        obj->peak.max_pq = PL_MIX(obj->peak.max_pq, max_pq, mix_coeff);
-        obj->peak.scene_avg_pq = PL_MIX(obj->peak.scene_avg_pq, scene_avg_pq,
-                                        mix_coeff);
-        obj->peak.scene_max_pq = PL_MIX(obj->peak.scene_max_pq, scene_max_pq,
-                                        mix_coeff);
-        obj->peak.max_y_pq = PL_MIX(obj->peak.max_y_pq, max_y_pq, mix_coeff);
-    }
+    const float bias = frame_wg_count ? (float) frame_wg_active / frame_wg_count
+                                      : 1.0f;
+    peak_state_update(gpu, obj, avg_pq, max_pq, scene_avg_pq, scene_max_pq, max_y_pq, bias, sig_dist, dt);
+    PL_TRACE(gpu, "Peak measurement: avg %.4f, max %.4f (PQ), spatial %.3f, "
+             "dt %.1f ms -> state avg %.4f, max %.4f", avg_pq, max_pq, sig_dist,
+             dt * 1e3f, obj->peak.avg_pq, obj->peak.max_pq);
+
+    obj->peak.has_sig = has_sig;
+    if (has_sig)
+        memcpy(obj->peak.sig, sig, sizeof(sig));
     return true;
 }
 
-// Try to consume the histogram recorded by the most recent
-// `pl_shader_detect_peak` call. This never blocks: the readback is only
-// performed once `pl_buf_poll` reports the histogram ready, so callers may
-// invoke this every frame (or several times per frame) without stalling the
-// present path. The smoothed peak state consequently lags the recorded
-// histogram by however long the GPU needs to finish the histogram dispatch,
-// typically one to two frames on a pipelined swapchain. A histogram that is
-// still in flight is kept for the next call (and dropped by the next
-// `pl_shader_detect_peak` if still not ready).
+// Arm and try to consume the histogram recorded by the most recent
+// `pl_shader_detect_peak` call. Must only be called once the shader carrying
+// that recording has actually been dispatched, since that is what this call
+// promises to the readback path (an undispatched histogram reads back empty,
+// and its buffer is still referenced by the pending shader).
+//
+// Does not block, except for the very first measurement after a reset, which
+// the tone mapper needs in order to map the current frame at all. The smoothed
+// peak state otherwise lags the recorded histogram by however long the GPU
+// needs to finish the histogram dispatch, typically one to two frames on a
+// pipelined swapchain. A histogram that is still in flight is kept for the next
+// call (and dropped by the next `pl_shader_detect_peak` if still not ready).
 void pl_peak_detect_flush(pl_gpu gpu, pl_shader_obj state)
 {
     if (!state || state->type != PL_SHADER_OBJ_COLOR_MAP)
         return;
     struct sh_color_map_obj *obj = state->priv;
+    obj->peak.buf_armed = !!obj->peak.buf;
     peak_buf_poll_update(gpu, obj);
 }
 
@@ -1374,6 +1577,7 @@ static bool detect_peak_common(pl_shader sh, struct pl_color_space csp,
     }
 
     const bool use_histogram = params->percentile > 0 && params->percentile < 100;
+    const bool use_signature = params->scene_cut_spatial > 0;
     size_t shmem_req = 5 * sizeof(uint32_t);
     if (use_histogram)
         shmem_req += sizeof(uint32_t[HIST_BINS]);
@@ -1402,8 +1606,16 @@ static bool detect_peak_common(pl_shader sh, struct pl_color_space csp,
     // remaining GPU time. If a histogram is still in flight at this point
     // (e.g. the renderer skipped frames), consume it now if ready, otherwise
     // drop it so the new histogram records into a clean buffer.
-    if (obj->peak.buf && !peak_buf_poll_update(gpu, obj))
-        pl_buf_destroy(gpu, &obj->peak.buf);
+    //
+    // Any buffer still held here belongs to an earlier recording, and a new one
+    // is only ever built after the previous shader was dispatched, so it is
+    // safe to arm even if nobody flushed it explicitly.
+    if (obj->peak.buf) {
+        obj->peak.buf_armed = true;
+        if (!peak_buf_poll_update(gpu, obj))
+            pl_buf_destroy(gpu, &obj->peak.buf);
+    }
+    obj->peak.buf_armed = false;
     static const struct peak_buf_data zero = {0};
 
 retry_ssbo:
@@ -1584,6 +1796,18 @@ retry_ssbo:
             atomicMax(frame_max_pq[slice], $wg_max);                            \
             atomicMax(frame_max_rgb[slice], $wg_rgb);                           \
         }                                                                       \
+        @if (use_signature) {                                                   \
+            /* Coarse spatial luminance map for scene cut detection. This       \
+             * deliberately averages over all pixels (black ones included), so  \
+             * that it describes the layout of the light in the frame. */       \
+            uint bx = (gl_WorkGroupID.x * ${const uint: SIG_GRID}) /            \
+                      gl_NumWorkGroups.x;                                       \
+            uint by = (gl_WorkGroupID.y * ${const uint: SIG_GRID}) /            \
+                      gl_NumWorkGroups.y;                                       \
+            uint block = by * ${const uint: SIG_GRID} + bx;                     \
+            atomicAdd(frame_blocks[block], $wg_sum / wg_size);                  \
+            atomicAdd(frame_block_wgs[block], 1u);                              \
+        @}                                                                      \
     }                                                                           \
     color = color_orig;                                                         \
     }
@@ -1661,8 +1885,8 @@ bool pl_get_detected_hdr_metadata(const pl_shader_obj state,
     // it has some bogus value, it should be strictly <= maxRGB.
     // TODO: Resolve this maxRGB vs maxY discrepancy, DV L1 metadata is based on
     // maxRGB, not maxY. HDR10+ though is maxY. Our API exposes maxY.
-    out->max_pq_y  = PL_MIN(obj->peak.max_y_pq, obj->peak.max_pq);
-    out->avg_pq_y  = obj->peak.avg_pq;
+    out->max_pq_y  = quantize_pq(PL_MIN(obj->peak.max_y_pq, obj->peak.max_pq));
+    out->avg_pq_y  = quantize_pq(obj->peak.avg_pq);
     out->scene_avg = scene_avg;
     for (int i = 0; i < PL_ARRAY_SIZE(out->scene_max); i++)
         out->scene_max[i] = scene_max;

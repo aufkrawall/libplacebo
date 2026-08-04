@@ -158,16 +158,51 @@ struct pl_peak_detect_params {
     float smoothing_period;
 
     // In order to avoid reacting sluggishly on scene changes as a result of
-    // the low-pass filter, we disable it when the difference between the
-    // current frame brightness and the average frame brightness exceeds a
-    // given threshold difference. But rather than a single hard cutoff, which
-    // would lead to weird discontinuities on fades, we gradually disable it
-    // over a small window of brightness ranges. These parameters control the
-    // lower and upper bounds of this window, in units of 1% PQ.
+    // the low-pass filter, the smoothing is bypassed entirely when a scene cut
+    // is detected, in which case the detected values snap to the new scene.
+    // These parameters are given in units of 1% PQ:
     //
-    // Setting either one of these to 0.0 disables this logic.
+    // - `scene_threshold_low` is a dead zone: brightness differences below
+    //   this are considered imperceptible and are not tracked at all, so that
+    //   frame-to-frame noise can never modulate the output. The response is
+    //   faded in smoothly between half this value and this value.
+    // - `scene_threshold_high` is the brightness difference above which a
+    //   frame *may* be treated as a scene cut. Whether it actually is one is
+    //   decided by `scene_cut_spatial`, so that a brightness jump inside a
+    //   continuous shot (an explosion, a lightning flash, a fade) is smoothed
+    //   like any other change instead of snapping.
+    //
+    // Setting either one of these to 0.0 disables the respective logic.
     float scene_threshold_low;
     float scene_threshold_high;
+
+    // Maximum rate of change of the detected values between scene cuts, in
+    // units of 1% PQ per second, separately for rising (`rise_rate`) and
+    // falling (`fall_rate`) brightness. This is what bounds how fast the tone
+    // curve may move while a shot is running: any temporal modulation of the
+    // source (flicker, strobes, fire, water sparkle) can only ever move the
+    // tone curve at this rate, so it cannot produce visible pulsating no
+    // matter how violent it is. Rising is allowed to be faster than falling,
+    // because tracking a new highlight late merely clips it for a moment,
+    // while releasing a peak too eagerly brightens the whole image.
+    //
+    // Unlike `smoothing_period`, these are wall-clock rates, so the behavior
+    // does not depend on the frame rate of the source. Setting either one to
+    // 0.0 disables the respective limit.
+    float rise_rate;
+    float fall_rate;
+
+    // Dissimilarity of the frame's coarse spatial luminance signature (the
+    // mean absolute difference of the per-block luminance against the previous
+    // measured frame, normalized by each frame's own spatial deviation)
+    // required to accept a brightness jump as a scene cut. Because the
+    // signature is normalized, it is invariant to how bright the frame is as a
+    // whole: a flash or a fade leaves it unchanged, while a cut to a different
+    // shot changes it drastically.
+    //
+    // Setting this to 0.0 treats every brightness jump beyond
+    // `scene_threshold_high` as a scene cut (no spatial confirmation).
+    float scene_cut_spatial;
 
     // Which percentile of the input image brightness histogram to consider as
     // the true peak of the scene. If this is set to 100 (or 0), the brightest
@@ -202,7 +237,10 @@ struct pl_peak_detect_params {
     .scene_threshold_low    = 1.0f,     \
     .scene_threshold_high   = 3.0f,     \
     .percentile             = 100.0f,   \
-    .black_cutoff           = 1.0f,
+    .black_cutoff           = 1.0f,     \
+    .rise_rate              = 25.0f,    \
+    .fall_rate              = 10.0f,    \
+    .scene_cut_spatial      = 0.35f,
 
 #define PL_PEAK_DETECT_HQ_DEFAULTS      \
     PL_PEAK_DETECT_DEFAULTS             \
