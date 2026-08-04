@@ -231,6 +231,12 @@ PL_API bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
                                   pl_shader_obj *state,
                                   const struct pl_peak_detect_params *params);
 
+// Consume the histogram recorded by the most recent `pl_shader_detect_peak`
+// call and update the smoothed peak state. Call this after the dispatch
+// containing the histogram has been submitted, so the readback only waits
+// for that dispatch instead of a whole frame of queued work.
+PL_API void pl_peak_detect_flush(pl_gpu gpu, pl_shader_obj state);
+
 // After dispatching the above shader, this function can be used to retrieve
 // the detected dynamic HDR metadata parameters. The other fields of
 // `metadata` are not written to. Returns whether or not any values were

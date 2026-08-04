@@ -1336,6 +1336,22 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
     }
 }
 
+// Consume the histogram recorded by the most recent `pl_shader_detect_peak`
+// call and update the smoothed peak state. The renderer calls this right
+// after the dispatch containing the histogram has been submitted, so the
+// readback only waits for the histogram's own dispatch instead of a whole
+// previous frame's worth of queued work (on D3D12 the readback copy is
+// queued behind that dispatch).
+void pl_peak_detect_flush(pl_gpu gpu, pl_shader_obj state)
+{
+    if (!state || state->type != PL_SHADER_OBJ_COLOR_MAP)
+        return;
+    struct sh_color_map_obj *obj = state->priv;
+    if (!obj->peak.buf)
+        return;
+    update_peak_buf(gpu, obj, true);
+}
+
 bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
                            pl_shader_obj *state,
                            const struct pl_peak_detect_params *params)
@@ -1370,9 +1386,12 @@ bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
     if (!obj)
         return false;
 
-    if (peak_detect_params_eq(&obj->peak.params, params)) {
-        update_peak_buf(gpu, obj, true); // prevent over-writing previous frame
-    } else {
+    // The previous frame's histogram is consumed by pl_peak_detect_flush()
+    // (called by the renderer right after the dispatch containing this
+    // histogram was submitted), not here: reading it here would queue the
+    // readback copy behind a whole frame of already-submitted work and stall
+    // the pipeline for that frame's remaining GPU time.
+    if (!peak_detect_params_eq(&obj->peak.params, params)) {
         pl_reset_detected_peak(*state);
     }
 

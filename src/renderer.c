@@ -404,6 +404,7 @@ struct pass_state {
     pl_fmt fbofmt[5];
     bool *fbos_used;
     bool need_peak_fbo; // need indirection for peak detection
+    bool peak_detect_pending; // histogram recorded; flush after its dispatch
 
     // Map of acquired frames
     struct {
@@ -1397,12 +1398,25 @@ static void hdr_update_peak(struct pass_state *pass)
     }
 
     pass->need_peak_fbo = !params->peak_detect_params->allow_delayed;
+    pass->peak_detect_pending = true;
     return;
 
 cleanup:
     // No peak detection required or supported, so clean up the state to avoid
     // confusing it with later frames where peak detection is enabled again
     pl_reset_detected_peak(rr->tone_map_state);
+}
+
+// Consume the peak histogram now that the dispatch containing it has been
+// submitted, so the readback only waits for that dispatch (see
+// pl_peak_detect_flush). No-op unless peak detection recorded a histogram
+// in this pass.
+static void pass_peak_flush(struct pass_state *pass)
+{
+    if (!pass->peak_detect_pending)
+        return;
+    pass->peak_detect_pending = false;
+    pl_peak_detect_flush(pass->rr->gpu, pass->rr->tone_map_state);
 }
 
 bool pl_renderer_get_hdr_metadata(pl_renderer rr,
@@ -2296,9 +2310,12 @@ static bool pass_scale_main(struct pass_state *pass)
     bool use_sigmoid = info.dir == SAMPLER_UP && params->sigmoid_params;
     bool use_linear  = info.dir == SAMPLER_DOWN;
 
-    // Opportunistically update peak here if it would save performance
-    if (info.dir == SAMPLER_UP)
-        hdr_update_peak(pass);
+    // Record the HDR peak histogram before the scaler, for all scale
+    // directions. This puts the histogram into the early (pre-scale)
+    // dispatch, so pass_peak_flush() below only waits for that dispatch
+    // instead of the whole frame's render work. (The histogram measures the
+    // debanded source image; the upscale path already did this.)
+    hdr_update_peak(pass);
 
     // We need to enable the full rendering pipeline if there are any user
     // shaders / hooks that might depend on it.
@@ -2363,6 +2380,7 @@ static bool pass_scale_main(struct pass_state *pass)
     src.tex = img_tex(pass, img);
     if (!src.tex)
         return false;
+    pass_peak_flush(pass);
     pass->need_peak_fbo = false;
 
     pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
@@ -2379,8 +2397,6 @@ static bool pass_scale_main(struct pass_state *pass)
         pl_shader_unsigmoidize(img_sh(pass, img), params->sigmoid_params);
 
 done:
-    if (info.dir != SAMPLER_UP)
-        hdr_update_peak(pass);
     pass_hook(pass, img, PL_HOOK_SCALED);
     return true;
 }
@@ -2564,6 +2580,7 @@ static void pass_convert_colors(struct pass_state *pass)
 
         if (pass->need_peak_fbo && !img_tex(pass, img))
             return;
+        pass_peak_flush(pass); // no-op if already flushed in the scaler
 
         // generate HDR feature map if required
         pl_tex feature_map = get_feature_map(pass);
