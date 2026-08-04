@@ -1504,8 +1504,6 @@ static void hdr_update_peak_early(struct pass_state *pass,
         goto cleanup;
 
     pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
-    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
-        goto cleanup;
 
     pl_tex scratch = get_fbo(pass, tex->params.w, tex->params.h,
                              pass->fbofmt[4], 4, "peak detection (raw)");
