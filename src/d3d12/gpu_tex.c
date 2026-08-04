@@ -456,6 +456,11 @@ void pl_d3d12_release_ex(pl_gpu gpu,
         // external wait, keeping the fence alive until the queue consumed it.
         pl_d3d12_cmd_begin(gpu);
         pl_d3d12_defer_release(gpu, (IUnknown *) params->wait.fence);
+
+        // The texture is only usable once the queued wait completes, so make
+        // `pl_tex_poll` reflect that: the next submission's fence signal
+        // happens strictly after the external wait on the same queue.
+        tex_p->last_use = pl_d3d12_pending_fence(gpu);
     }
     tex_p->state = params->state;
     tex_p->held = false;
