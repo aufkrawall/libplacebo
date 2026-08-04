@@ -714,14 +714,19 @@ static bool bind_descriptors(pl_gpu gpu,
         {
             pl_tex tex = binding->object;
             struct pl_tex_d3d12 *tex_p = PL_PRIV(tex);
+            // A failed transition means the texture is externally held or the
+            // device is gone; binding it anyway would run the pass against a
+            // resource in a state this backend does not own.
             if (srv) {
-                pl_d3d12_transition_tex(gpu, tex,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                if (!pl_d3d12_transition_tex(gpu, tex,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+                    return false;
                 source = tex_p->srv;
             } else {
-                pl_d3d12_transition_tex(gpu, tex,
-                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (!pl_d3d12_transition_tex(gpu, tex,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                    return false;
                 source = tex_p->uav;
                 uav_barrier(cmd, tex_p->resource);
             }
@@ -849,8 +854,9 @@ void pl_d3d12_pass_run(pl_gpu gpu,
                         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)));
 
         struct pl_tex_d3d12 *target = PL_PRIV(params->target);
-        pl_d3d12_transition_tex(gpu, params->target,
-                                D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (!pl_d3d12_transition_tex(gpu, params->target,
+                                     D3D12_RESOURCE_STATE_RENDER_TARGET))
+            goto done;
         if (!pass->params.load_target) {
             D3D12_DISCARD_REGION discard = {
                 .FirstSubresource = target->subresource,

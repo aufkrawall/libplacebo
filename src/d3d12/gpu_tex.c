@@ -454,7 +454,13 @@ void pl_d3d12_release_ex(pl_gpu gpu,
         }
         // An empty command list puts the internal timeline signal after the
         // external wait, keeping the fence alive until the queue consumed it.
-        pl_d3d12_cmd_begin(gpu);
+        // Without that list there is no future signal to point `last_use` at,
+        // and `pl_tex_poll` would report the texture ready before the queued
+        // wait completes, so bail instead of publishing a stale value.
+        if (!pl_d3d12_cmd_begin(gpu)) {
+            IUnknown_Release((IUnknown *) params->wait.fence);
+            return;
+        }
         pl_d3d12_defer_release(gpu, (IUnknown *) params->wait.fence);
 
         // The texture is only usable once the queued wait completes, so make
@@ -492,7 +498,12 @@ bool pl_d3d12_hold_ex(pl_gpu gpu,
             pl_d3d12_after_error(p->ctx, hr);
             return false;
         }
-        pl_d3d12_cmd_begin(gpu);
+        // Keeps the external fence alive until the queue has consumed the
+        // signal above.
+        if (!pl_d3d12_cmd_begin(gpu)) {
+            IUnknown_Release((IUnknown *) params->signal.fence);
+            return false;
+        }
         pl_d3d12_defer_release(gpu, (IUnknown *) params->signal.fence);
     }
     tex_p->held = true;
@@ -515,7 +526,11 @@ void pl_d3d12_tex_clear_ex(pl_gpu gpu, pl_tex tex, union pl_clear_color color)
         PL_ERR(gpu, "D3D12 clear requires a render-target view");
         return;
     }
-    pl_d3d12_transition_tex(gpu, tex, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    // A failed transition means the texture is externally held (or the device
+    // is gone); clearing it anyway would record work against a resource in a
+    // state this backend does not own.
+    if (!pl_d3d12_transition_tex(gpu, tex, D3D12_RESOURCE_STATE_RENDER_TARGET))
+        return;
     ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
     if (!cmd)
         return;
@@ -550,10 +565,11 @@ void pl_d3d12_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
     {
         struct pl_tex_d3d12 *src_p = PL_PRIV(params->src);
         struct pl_tex_d3d12 *dst_p = PL_PRIV(params->dst);
-        pl_d3d12_transition_tex(gpu, params->src,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE);
-        pl_d3d12_transition_tex(gpu, params->dst,
-                                D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!pl_d3d12_transition_tex(gpu, params->src,
+                                     D3D12_RESOURCE_STATE_COPY_SOURCE) ||
+            !pl_d3d12_transition_tex(gpu, params->dst,
+                                     D3D12_RESOURCE_STATE_COPY_DEST))
+            return;
         ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
         if (!cmd)
             return;
@@ -678,7 +694,8 @@ bool pl_d3d12_tex_upload(pl_gpu gpu,
         footprint.Offset = src_offset;
     }
 
-    pl_d3d12_transition_tex(gpu, tex, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!pl_d3d12_transition_tex(gpu, tex, D3D12_RESOURCE_STATE_COPY_DEST))
+        return false;
     ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
     if (!cmd)
         return false;
@@ -825,7 +842,8 @@ bool pl_d3d12_tex_download(pl_gpu gpu,
             &IID_ID3D12Resource, (void **) &dst_resource));
     }
 
-    pl_d3d12_transition_tex(gpu, tex, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (!pl_d3d12_transition_tex(gpu, tex, D3D12_RESOURCE_STATE_COPY_SOURCE))
+        goto error;
     ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
     if (!cmd)
         goto error;
