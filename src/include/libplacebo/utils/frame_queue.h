@@ -121,7 +121,12 @@ PL_API void pl_queue_reset(pl_queue queue);
 //
 // When no more frames are available, call this function with `frame == NULL`
 // to indicate EOF and begin draining the frame queue.
-PL_API void pl_queue_push(pl_queue queue, const struct pl_source_frame *frame);
+// Push a frame onto the queue. Returns the unique signature assigned to the
+// (primary) frame entry, or 0 if `frame` was NULL (EOF). The signature is
+// stable for the lifetime of the queue and is what `pl_frame_mix.signatures`
+// reports for this frame, so callers can use it to key per-frame state such
+// as pre-rendered frame caches.
+PL_API uint64_t pl_queue_push(pl_queue queue, const struct pl_source_frame *frame);
 
 // Variant of `pl_queue_push` that blocks while the queue is judged
 // (internally) to be "too full". This is useful for asynchronous decoder loops

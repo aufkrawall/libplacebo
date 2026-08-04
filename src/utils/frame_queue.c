@@ -276,16 +276,16 @@ static inline void update_estimate(struct pool *pool, double cur)
         pool->estimate = pool->sum / pool->num;
 }
 
-static void queue_push(pl_queue p, const struct pl_source_frame *src)
+static uint64_t queue_push(pl_queue p, const struct pl_source_frame *src)
 {
     if (!src && (p->status == PL_QUEUE_EOF || p->status == PL_QUEUE_ERR))
-        return; // ignore duplicate EOF, or EOF after error
+        return 0; // ignore duplicate EOF, or EOF after error
 
     if (p->status == PL_QUEUE_EOF && src) {
         PL_INFO(p, "Received frame after EOF signaled... discarding frame!");
         if (src->discard)
             src->discard(src);
-        return;
+        return 0;
     }
 
     pl_cond_signal(&p->wakeup);
@@ -300,7 +300,7 @@ static void queue_push(pl_queue p, const struct pl_source_frame *src)
                     "interlaced frame with PTS %f, discarding last field!",
                     last->pts);
         }
-        return;
+        return 0;
     }
 
     // Update FPS estimates if possible/reasonable
@@ -328,6 +328,7 @@ static void queue_push(pl_queue p, const struct pl_source_frame *src)
         .pts = src->pts,
         .src = *src,
     };
+    uint64_t sig = entry->signature;
     pl_rc_init(&entry->rc);
     PL_ARRAY_POP(p->cache, &entry->cache);
     PL_TRACE(p, "Added new frame id %"PRIu64" with PTS %f",
@@ -341,7 +342,7 @@ static void queue_push(pl_queue p, const struct pl_source_frame *src)
         if (i == 0 || p->queue.elem[i - 1]->pts <= entry->pts) {
             if (!interlaced) {
                 PL_ARRAY_INSERT_AT(p, p->queue, i, entry);
-                break;
+                goto out;
             } else {
                 struct entry *prev = i > 0 ? p->queue.elem[i - 1] : NULL;
                 struct entry *next = i < p->queue.num ? p->queue.elem[i] : NULL;
@@ -378,7 +379,7 @@ static void queue_push(pl_queue p, const struct pl_source_frame *src)
                     entry->defer_second_field = true;
                     PL_ARRAY_INSERT_AT(p, p->queue, i, entry);
                     pl_free(entry2);
-                    break;
+                    goto out;
                 }
 
                 entry2->field = pl_field_other(entry->field);
@@ -425,20 +426,23 @@ static void queue_push(pl_queue p, const struct pl_source_frame *src)
 
                 PL_ARRAY_INSERT_AT(p, p->queue, i, entry);
                 PL_ARRAY_INSERT_AT(p, p->queue, i+1, entry2);
-                break;
+                goto out;
             }
         }
     }
 
+out:
     if (p->status == PL_QUEUE_MORE)
         p->status = PL_QUEUE_OK;
+    return sig;
 }
 
-void pl_queue_push(pl_queue p, const struct pl_source_frame *frame)
+uint64_t pl_queue_push(pl_queue p, const struct pl_source_frame *frame)
 {
     pl_mutex_lock(&p->lock_weak);
-    queue_push(p, frame);
+    uint64_t sig = queue_push(p, frame);
     pl_mutex_unlock(&p->lock_weak);
+    return sig;
 }
 
 enum pl_queue_status pl_queue_get_status(pl_queue p)

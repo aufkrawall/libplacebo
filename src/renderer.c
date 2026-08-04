@@ -36,6 +36,7 @@ struct cached_frame {
     pl_tex tex;
     int comps;
     bool evict; // for garbage collection
+    bool keep;  // prepared ahead of time; do not evict before first use
 };
 
 struct sampler {
@@ -405,6 +406,7 @@ struct pass_state {
     bool *fbos_used;
     bool need_peak_fbo; // need indirection for peak detection
     bool peak_detect_pending; // histogram recorded; flush after its dispatch
+    bool peak_early; // histogram already recorded+flushed from the raw planes
 
     // Map of acquired frames
     struct {
@@ -1433,6 +1435,123 @@ struct plane_state {
     float plane_w, plane_h; // logical plane dimensions
 };
 
+// Record the HDR peak histogram from the raw (pre-deband) reference plane in
+// a dedicated early dispatch, and flush it immediately. The readback then
+// only waits for this cheap sampling dispatch instead of the deband pass,
+// which keeps the synchronous current-frame peak affordable on swapchains
+// with a small present queue (where the VO thread has to stay well under one
+// vsync of non-queued work per frame). The deband does not materially change
+// the luminance percentiles the peak detection measures, and for YCbCr
+// content sampling the luma plane alone yields the same luminance as the
+// decoded composite (the RGB->Y luma coefficients sum to 1).
+static void hdr_update_peak_early(struct pass_state *pass,
+                                  struct plane_state *planes)
+{
+    const struct pl_render_params *params = pass->params;
+    pl_renderer rr = pass->rr;
+    const struct pl_frame *image = &pass->image;
+
+    if (!params->peak_detect_params || !pl_color_space_is_hdr(&image->color))
+        goto cleanup;
+    if (rr->errors & PL_RENDER_ERR_PEAK_DETECT)
+        goto cleanup;
+    if (pass->fbofmt[4] && !(pass->fbofmt[4]->caps & PL_FMT_CAP_STORABLE))
+        goto cleanup;
+    if (!rr->gpu->limits.max_ssbo_size)
+        goto cleanup;
+
+    float max_peak = pl_color_transfer_nominal_peak(image->color.transfer) *
+                     PL_COLOR_SDR_WHITE;
+    if (image->color.transfer == PL_COLOR_TRC_HLG)
+        max_peak = image->color.hdr.max_luma;
+    if (max_peak <= pass->target.color.hdr.max_luma + 1e-6)
+        goto cleanup; // no adaptation needed
+    if (image->color.hdr.avg_pq_y)
+        goto cleanup; // DV metadata already present
+
+    enum pl_hdr_metadata_type metadata = PL_HDR_METADATA_ANY;
+    if (params->color_map_params)
+        metadata = params->color_map_params->metadata;
+    if (metadata && metadata != PL_HDR_METADATA_CIE_Y)
+        goto cleanup; // metadata will be unused
+
+    const struct pl_color_map_params *cpars = params->color_map_params;
+    bool uses_ootf = cpars && cpars->tone_mapping_function == &pl_tone_map_st2094_40;
+    if (uses_ootf && image->color.hdr.ootf.num_anchors)
+        goto cleanup; // HDR10+ OOTF is being used
+    if (params->lut && params->lut_type == PL_LUT_CONVERSION)
+        goto cleanup; // LUT handles tone mapping
+
+    struct plane_state *ref = &planes[pass->src_ref];
+    pl_tex tex = ref->img.tex ? ref->img.tex : ref->plane.texture;
+    if (!ref->type || !tex)
+        goto cleanup;
+
+    pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
+    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+        goto cleanup;
+
+    pl_shader_sample_direct(sh, pl_sample_src(
+        .tex = tex,
+        .address_mode = ref->plane.address_mode,
+        .components = ref->plane.components,
+        .scale = pl_color_repr_normalize(&ref->img.repr),
+    ));
+
+    if (ref->type == PLANE_LUMA) {
+        // YCbCr content: the luma plane alone carries the luminance. Since
+        // the RGB->Y luma coefficients sum to 1, replicating the luma across
+        // all channels reproduces the decoded luma exactly.
+        GLSL("color.rgb = vec3(color.r); \n");
+    }
+
+    if (!pl_shader_detect_peak(sh, image->color, &rr->tone_map_state,
+                               params->peak_detect_params))
+    {
+        PL_WARN(rr, "Failed creating HDR peak detection shader.. disabling");
+        rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
+        goto cleanup;
+    }
+
+    // The dispatch only needs a scratch target of the plane size; its color
+    // output is discarded. Release the FBO again so the main pipeline can
+    // reuse the slot (keeps the pool from growing an extra full-size
+    // intermediate).
+    pl_tex scratch = get_fbo(pass, tex->params.w, tex->params.h,
+                             pass->fbofmt[4], 4, "peak detection (raw)");
+    if (!scratch)
+        goto cleanup;
+
+    bool ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
+        .shader = &sh,
+        .target = scratch,
+    ));
+
+    for (int i = 0; i < rr->fbos[pass->info.stage].num; i++) {
+        if (rr->fbos[pass->info.stage].elem[i] == scratch) {
+            pass->fbos_used[i] = false;
+            break;
+        }
+    }
+
+    if (!ok) {
+        PL_WARN(rr, "Failed dispatching early peak detection.. disabling");
+        rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
+        goto cleanup;
+    }
+
+    // Consume the histogram now; the readback only waits for the early
+    // sampling dispatch.
+    pl_peak_detect_flush(rr->gpu, rr->tone_map_state);
+    pass->peak_early = true;
+    return;
+
+cleanup:
+    // No peak detection required or supported, so clean up the state to avoid
+    // confusing it with later frames where peak detection is enabled again
+    pl_reset_detected_peak(rr->tone_map_state);
+}
+
 static const char *plane_type_names[] = {
     [PLANE_INVALID] = "invalid",
     [PLANE_ALPHA]   = "alpha",
@@ -2008,6 +2127,12 @@ static bool pass_read_image(struct pass_state *pass)
     if (!pl_color_system_is_ycbcr_like(image->repr.sys))
         neutral_chroma = neutral_luma;
 
+    // Record the HDR peak histogram from the raw planes up front, so the
+    // readback only waits for this cheap dispatch instead of the deband
+    // (see hdr_update_peak_early). The fused recording in pass_scale_main is
+    // skipped when this succeeded.
+    hdr_update_peak_early(pass, planes);
+
     // Compute the sampling rc of each plane
     for (int i = 0; i < image->num_planes; i++) {
         struct plane_state *st = &planes[i];
@@ -2314,8 +2439,11 @@ static bool pass_scale_main(struct pass_state *pass)
     // directions. This puts the histogram into the early (pre-scale)
     // dispatch, so pass_peak_flush() below only waits for that dispatch
     // instead of the whole frame's render work. (The histogram measures the
-    // debanded source image; the upscale path already did this.)
-    hdr_update_peak(pass);
+    // debanded source image; the upscale path already did this.) When the
+    // raw-plane early recording in pass_read_image succeeded, there is
+    // nothing left to do here.
+    if (!pass->peak_early)
+        hdr_update_peak(pass);
 
     // We need to enable the full rendering pipeline if there are any user
     // shaders / hooks that might depend on it.
@@ -4065,6 +4193,90 @@ static struct params_info render_params_info(const struct pl_render_params *para
     return info;
 }
 
+// Render a single frame's per-frame pipeline (debanding, scaling, color
+// management, tone mapping) into its cached mixing texture. Shared by
+// `pl_render_image_mix` (lazy fill on first use) and
+// `pl_render_image_prepare` (ahead-of-time fill).
+static bool render_frame_cached(struct pass_state *pass,
+                                const struct pl_frame *img,
+                                const struct pl_frame *ptarget,
+                                struct cached_frame *f,
+                                uint64_t params_hash,
+                                int out_w, int out_h)
+{
+    pl_renderer rr = pass->rr;
+    struct pass_state inter_pass = {
+        .rr = rr,
+        .params = pass->params,
+        .image = *img,
+        .target = *ptarget,
+        .info.stage = PL_RENDER_STAGE_FRAME,
+        .acquired = pass->acquired,
+    };
+
+    // Render a single frame up to `pass_output_target`
+    memcpy(inter_pass.fbofmt, pass->fbofmt, sizeof(pass->fbofmt));
+    if (!pass_init(&inter_pass, true))
+        return false;
+
+    bool ok = false;
+    pass_begin_frame(&inter_pass);
+    if (!(ok = pass_read_image(&inter_pass)))
+        goto error;
+    if (!(ok = pass_scale_main(&inter_pass)))
+        goto error;
+    pass_convert_colors(&inter_pass);
+
+    pl_assert(inter_pass.img.sh); // guaranteed by `pass_convert_colors`
+    pl_shader_set_alpha(inter_pass.img.sh, &inter_pass.img.repr,
+                        PL_ALPHA_PREMULTIPLIED); // for frame mixing
+
+    pl_assert(inter_pass.img.w == out_w &&
+              inter_pass.img.h == out_h);
+
+    ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
+        .shader = &inter_pass.img.sh,
+        .target = f->tex,
+    ));
+    if (!ok)
+        goto error;
+
+    float sx = out_w / pl_rect_w(inter_pass.dst_rect),
+          sy = out_h / pl_rect_h(inter_pass.dst_rect);
+
+    pl_transform2x2 shift = {
+        .mat.m = {{ sx, 0, }, { 0, sy, }},
+        .c = {
+            -sx * inter_pass.dst_rect.x0,
+            -sy * inter_pass.dst_rect.y0
+        },
+    };
+
+    if (inter_pass.rotation % PL_ROTATION_180 == PL_ROTATION_90) {
+        PL_SWAP(shift.mat.m[0][0], shift.mat.m[0][1]);
+        PL_SWAP(shift.mat.m[1][0], shift.mat.m[1][1]);
+    }
+
+    draw_overlays(&inter_pass, f->tex, inter_pass.img.comps, NULL,
+                  inter_pass.image.overlays,
+                  inter_pass.image.num_overlays,
+                  inter_pass.img.color,
+                  inter_pass.img.repr,
+                  &shift);
+
+    f->params_hash = params_hash;
+    f->crop = img->crop;
+    f->color = inter_pass.img.color;
+    f->repr = inter_pass.img.repr;
+    f->comps = inter_pass.img.comps;
+    f->profile = pass->target.profile;
+
+error:
+    inter_pass.acquired.target = false; // don't release target
+    pass_uninit(&inter_pass);
+    return ok;
+}
+
 #define MAX_MIX_FRAMES 16
 
 bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
@@ -4112,7 +4324,9 @@ bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
     float wsum = 0.0;
 
     // Garbage collect the cache by evicting all frames from the cache that are
-    // not determined to still be required
+    // not determined to still be required. Frames prepared ahead of time
+    // (pl_render_image_prepare) are exempt until they have been used by a
+    // mix call at least once.
     for (int i = 0; i < rr->frames.num; i++)
         rr->frames.elem[i].evict = true;
 
@@ -4202,6 +4416,7 @@ retry:
             if (rr->frames.elem[j].signature == sig) {
                 f = &rr->frames.elem[j];
                 f->evict = false;
+                f->keep = false;
                 break;
             }
         }
@@ -4277,76 +4492,8 @@ retry:
                 goto fallback;
             }
 
-            struct pass_state inter_pass = {
-                .rr = rr,
-                .params = pass.params,
-                .image = *img,
-                .target = *ptarget,
-                .info.stage = PL_RENDER_STAGE_FRAME,
-                .acquired = pass.acquired,
-            };
-
-            // Render a single frame up to `pass_output_target`
-            memcpy(inter_pass.fbofmt, pass.fbofmt, sizeof(pass.fbofmt));
-            if (!pass_init(&inter_pass, true))
-                goto fail;
-
-            pass_begin_frame(&inter_pass);
-            if (!(ok = pass_read_image(&inter_pass)))
-                goto inter_pass_error;
-            if (!(ok = pass_scale_main(&inter_pass)))
-                goto inter_pass_error;
-            pass_convert_colors(&inter_pass);
-
-            pl_assert(inter_pass.img.sh); // guaranteed by `pass_convert_colors`
-            pl_shader_set_alpha(inter_pass.img.sh, &inter_pass.img.repr,
-                                PL_ALPHA_PREMULTIPLIED); // for frame mixing
-
-            pl_assert(inter_pass.img.w == out_w &&
-                      inter_pass.img.h == out_h);
-
-            ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
-                .shader = &inter_pass.img.sh,
-                .target = f->tex,
-            ));
-            if (!ok)
-                goto inter_pass_error;
-
-            float sx = out_w / pl_rect_w(inter_pass.dst_rect),
-                  sy = out_h / pl_rect_h(inter_pass.dst_rect);
-
-            pl_transform2x2 shift = {
-                .mat.m = {{ sx, 0, }, { 0, sy, }},
-                .c = {
-                    -sx * inter_pass.dst_rect.x0,
-                    -sy * inter_pass.dst_rect.y0
-                },
-            };
-
-            if (inter_pass.rotation % PL_ROTATION_180 == PL_ROTATION_90) {
-                PL_SWAP(shift.mat.m[0][0], shift.mat.m[0][1]);
-                PL_SWAP(shift.mat.m[1][0], shift.mat.m[1][1]);
-            }
-
-            draw_overlays(&inter_pass, f->tex, inter_pass.img.comps, NULL,
-                          inter_pass.image.overlays,
-                          inter_pass.image.num_overlays,
-                          inter_pass.img.color,
-                          inter_pass.img.repr,
-                          &shift);
-
-            f->params_hash = par_info.hash;
-            f->crop = img->crop;
-            f->color = inter_pass.img.color;
-            f->repr = inter_pass.img.repr;
-            f->comps = inter_pass.img.comps;
-            f->profile = target->profile;
-            // fall through
-
-inter_pass_error:
-            inter_pass.acquired.target = false; // don't release target
-            pass_uninit(&inter_pass);
-            if (!ok)
+            if (!render_frame_cached(&pass, img, ptarget, f, par_info.hash,
+                                     out_w, out_h))
                 goto fail;
         }
 
@@ -4359,7 +4506,7 @@ inter_pass_error:
 
     // Evict the frames we *don't* need
     for (int i = 0; i < rr->frames.num; ) {
-        if (rr->frames.elem[i].evict) {
+        if (rr->frames.elem[i].evict && !rr->frames.elem[i].keep) {
             PL_TRACE(rr, "Evicting frame with signature %llx from cache",
                      (unsigned long long) rr->frames.elem[i].signature);
             PL_ARRAY_APPEND(rr, rr->frame_fbos, rr->frames.elem[i].tex);
@@ -4479,6 +4626,151 @@ fail:
 fallback:
     pass_uninit(&pass);
     return pl_render_image(rr, refimg, ptarget, params);
+
+error: // for parameter validation failures
+    return false;
+}
+
+bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
+                             const struct pl_frame *ptarget,
+                             const struct pl_render_params *params)
+{
+    if (!images->num_frames)
+        return true;
+
+    params = PL_DEF(params, &pl_render_default_params);
+    struct params_info par_info = render_params_info(params);
+    pl_dispatch_mark_dynamic(rr->dp, params->dynamic_constants);
+
+    require(images->num_frames >= 1);
+    require(images->vsync_duration > 0.0);
+    for (int i = 0; i < images->num_frames - 1; i++)
+        require(images->timestamps[i] <= images->timestamps[i+1]);
+
+    // The per-frame passes only need the target for its geometry and color
+    // management. If the caller supplied a target without planes, create a
+    // temporary render target of the crop size; nothing is ever rendered
+    // into it.
+    struct pl_frame target = *ptarget;
+    pl_tex tmp = NULL;
+    if (!target.num_planes && pl_rect_w(target.crop) > 0 &&
+        pl_rect_h(target.crop) > 0)
+    {
+        pl_fmt fmt = pl_find_fmt(rr->gpu, PL_FMT_FLOAT, 4, 16, 0,
+                                 PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
+        if (!fmt)
+            fmt = pl_find_fmt(rr->gpu, PL_FMT_UNORM, 4, 16, 0,
+                              PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
+        tmp = pl_tex_create(rr->gpu, pl_tex_params(
+            .w = (int) pl_rect_w(target.crop),
+            .h = (int) pl_rect_h(target.crop),
+            .format = fmt,
+            .sampleable = true,
+            .renderable = true,
+        ));
+        if (!tmp)
+        {
+            PL_ERR(rr, "Could not create temporary prepare target!");
+            goto error;
+        }
+        target = *ptarget;
+        target.planes[0] = (struct pl_plane) {
+            .texture = tmp,
+            .components = 4,
+        };
+        target.num_planes = 1;
+    }
+
+    const struct pl_frame *refimg = pl_frame_mix_nearest(images);
+    struct pass_state pass = {
+        .rr = rr,
+        .params = params,
+        .image = *refimg,
+        .target = target,
+        .info.stage = PL_RENDER_STAGE_BLEND,
+    };
+
+    if (rr->errors & PL_RENDER_ERR_FRAME_MIXING)
+        goto fallback;
+    if (!pass_init(&pass, false))
+        goto fallback;
+
+    int out_w = abs(pl_rect_w(pass.dst_rect)),
+        out_h = abs(pl_rect_h(pass.dst_rect));
+    if (!out_w || !out_h)
+        goto fallback;
+
+    for (int i = 0; i < images->num_frames; i++) {
+        uint64_t sig = images->signatures[i];
+        const struct pl_frame *img = images->frames[i];
+
+        struct cached_frame *f = NULL;
+        for (int j = 0; j < rr->frames.num; j++) {
+            if (rr->frames.elem[j].signature == sig) {
+                f = &rr->frames.elem[j];
+                break;
+            }
+        }
+
+        if (!f) {
+            // Signature does not exist in the cache yet, so grow it
+            PL_ARRAY_GROW(rr, rr->frames);
+            f = &rr->frames.elem[rr->frames.num++];
+            *f = (struct cached_frame) { .signature = sig };
+        }
+        // Protect the entry from garbage collection until the first mix call
+        // actually uses it (the mix clears the flag).
+        f->keep = true;
+
+        // Reuse the entry if it is still valid for the current parameters,
+        // geometry and colorspace; otherwise re-render it. This mirrors the
+        // strict single-frame reuse semantics of `pl_render_image_mix`.
+        if (f->tex &&
+            f->tex->params.w == out_w && f->tex->params.h == out_h &&
+            pl_rect2d_eq(f->crop, img->crop) &&
+            f->params_hash == par_info.hash &&
+            pl_color_space_equal(&f->color, &target.color) &&
+            pl_icc_profile_equal(&f->profile, &target.profile))
+        {
+            continue;
+        }
+
+        if (!f->tex) {
+            if (PL_ARRAY_POP(rr->frame_fbos, &f->tex))
+                pl_tex_invalidate(rr->gpu, f->tex);
+        }
+
+        bool ok = pl_tex_recreate(rr->gpu, &f->tex, pl_tex_params(
+            .w = out_w,
+            .h = out_h,
+            .format = pass.fbofmt[4],
+            .sampleable = true,
+            .renderable = true,
+            .blit_dst = pass.fbofmt[4]->caps & PL_FMT_CAP_BLITTABLE,
+            .storable = pass.fbofmt[4]->caps & PL_FMT_CAP_STORABLE,
+        ));
+        if (!ok) {
+            PL_ERR(rr, "Could not create intermediate texture for frame "
+                   "mixing.. disabling!");
+            rr->errors |= PL_RENDER_ERR_FRAME_MIXING;
+            goto fallback;
+        }
+
+        if (!render_frame_cached(&pass, img, &target, f, par_info.hash,
+                                 out_w, out_h))
+            goto fail;
+    }
+
+    pass_uninit(&pass);
+    pl_tex_destroy(rr->gpu, &tmp);
+    return true;
+
+fail:
+    pass_uninit(&pass);
+    // fall through
+fallback:
+    pl_tex_destroy(rr->gpu, &tmp);
+    return false;
 
 error: // for parameter validation failures
     return false;

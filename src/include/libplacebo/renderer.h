@@ -876,6 +876,23 @@ PL_API bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *image
                                 const struct pl_frame *target,
                                 const struct pl_render_params *params);
 
+// Pre-render the given frames into the renderer's internal frame cache,
+// without touching the target. This runs the expensive per-frame passes
+// (debanding, scaling, color management, tone mapping) ahead of time, so
+// that subsequent `pl_render_image_mix` calls only need to mix the cached
+// results - which is useful for keeping the per-present cost low on
+// swapchains with a small present queue. Frames that are already cached
+// (same signature, params, geometry and color space) are skipped. The
+// `target` is used for output geometry and color management, exactly like in
+// `pl_render_image_mix`; it may be a frame without any planes (only crop,
+// color and repr are required) in which case a temporary render target is
+// created internally. `images->signatures` must match the signatures
+// reported by the frame queue (`pl_queue_push`).
+PL_API bool pl_render_image_prepare(pl_renderer rr,
+                                    const struct pl_frame_mix *images,
+                                    const struct pl_frame *target,
+                                    const struct pl_render_params *params);
+
 // Analog of `pl_frame_infer` corresponding to `pl_render_image_mix`. This
 // function will *not* mutate the frames contained in `mix`, and instead
 // return an adjusted copy of the "reference" frame for that image mix in
