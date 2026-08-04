@@ -231,10 +231,12 @@ PL_API bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
                                   pl_shader_obj *state,
                                   const struct pl_peak_detect_params *params);
 
-// Consume the histogram recorded by the most recent `pl_shader_detect_peak`
-// call and update the smoothed peak state. Call this after the dispatch
-// containing the histogram has been submitted, so the readback only waits
-// for that dispatch instead of a whole frame of queued work.
+// Try to consume the histogram recorded by the most recent
+// `pl_shader_detect_peak` call and update the smoothed peak state. This never
+// blocks: the readback is only performed once the histogram is ready, so it
+// can be called every frame without stalling the present path. The state
+// consequently lags the recorded histogram by however long the GPU needs to
+// finish the histogram dispatch (typically one to two frames).
 PL_API void pl_peak_detect_flush(pl_gpu gpu, pl_shader_obj state);
 
 // After dispatching the above shader, this function can be used to retrieve

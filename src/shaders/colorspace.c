@@ -1222,15 +1222,21 @@ static float measure_peak(const struct peak_buf_data *data, float percentile,
     pl_unreachable();
 }
 
-// if `force` is true, ensures the buffer is read, even if `allow_delayed`
-static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force)
+// Try to consume the histogram recorded by the most recent
+// `pl_shader_detect_peak` call and update the smoothed peak state. Never
+// blocks: the readback is only performed once `pl_buf_poll` reports the
+// buffer ready; otherwise the buffer is left in flight for a later call
+// (e.g. the next rendered frame) or dropped by the next recording. Returns
+// true if the buffer was consumed (whether or not the peak state changed),
+// false if it is still in flight.
+static bool peak_buf_poll_update(pl_gpu gpu, struct sh_color_map_obj *obj)
 {
     const struct pl_peak_detect_params *params = &obj->peak.params;
     if (!obj->peak.buf)
-        return;
+        return true;
 
-    if (!force && params->allow_delayed && pl_buf_poll(gpu, obj->peak.buf, 0))
-        return; // buffer not ready yet
+    if (pl_buf_poll(gpu, obj->peak.buf, 0))
+        return false; // buffer still in flight; keep it for a later call
 
     bool ok;
     struct peak_buf_data data = {0};
@@ -1247,17 +1253,11 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
         // No data read? Possibly this peak obj has not been executed yet
         if (!ok) {
             PL_ERR(gpu, "Failed reading peak detection buffer!");
-        } else if (params->allow_delayed) {
-            PL_TRACE(gpu, "Peak detection buffer not yet ready, ignoring..");
         } else {
-            PL_WARN(gpu, "Peak detection usage error: attempted detecting peak "
-                    "and using detected peak in the same shader program, "
-                    "but `params->allow_delayed` is false! Ignoring, but "
-                    "expect incorrect output.");
+            PL_TRACE(gpu, "Peak detection buffer not yet ready, dropping..");
         }
-        if (force || !ok)
-            pl_buf_destroy(gpu, &obj->peak.buf);
-        return;
+        pl_buf_destroy(gpu, &obj->peak.buf);
+        return true;
     }
 
     uint64_t frame_sum_pq = 0u, frame_sum_lin = 0u,
@@ -1334,22 +1334,24 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
                                         mix_coeff);
         obj->peak.max_y_pq = PL_MIX(obj->peak.max_y_pq, max_y_pq, mix_coeff);
     }
+    return true;
 }
 
-// Consume the histogram recorded by the most recent `pl_shader_detect_peak`
-// call and update the smoothed peak state. The renderer calls this right
-// after the dispatch containing the histogram has been submitted, so the
-// readback only waits for the histogram's own dispatch instead of a whole
-// previous frame's worth of queued work (on D3D12 the readback copy is
-// queued behind that dispatch).
+// Try to consume the histogram recorded by the most recent
+// `pl_shader_detect_peak` call. This never blocks: the readback is only
+// performed once `pl_buf_poll` reports the histogram ready, so callers may
+// invoke this every frame (or several times per frame) without stalling the
+// present path. The smoothed peak state consequently lags the recorded
+// histogram by however long the GPU needs to finish the histogram dispatch,
+// typically one to two frames on a pipelined swapchain. A histogram that is
+// still in flight is kept for the next call (and dropped by the next
+// `pl_shader_detect_peak` if still not ready).
 void pl_peak_detect_flush(pl_gpu gpu, pl_shader_obj state)
 {
     if (!state || state->type != PL_SHADER_OBJ_COLOR_MAP)
         return;
     struct sh_color_map_obj *obj = state->priv;
-    if (!obj->peak.buf)
-        return;
-    update_peak_buf(gpu, obj, true);
+    peak_buf_poll_update(gpu, obj);
 }
 
 bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
@@ -1386,16 +1388,19 @@ bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
     if (!obj)
         return false;
 
-    // The previous frame's histogram is consumed by pl_peak_detect_flush()
-    // (called by the renderer right after the dispatch containing this
-    // histogram was submitted), not here: reading it here would queue the
-    // readback copy behind a whole frame of already-submitted work and stall
-    // the pipeline for that frame's remaining GPU time.
     if (!peak_detect_params_eq(&obj->peak.params, params)) {
         pl_reset_detected_peak(*state);
     }
 
-    pl_assert(!obj->peak.buf);
+    // The previous frame's histogram is consumed asynchronously by
+    // pl_peak_detect_flush() (the renderer calls it every frame without
+    // blocking); reading it here would queue the readback copy behind a whole
+    // frame of already-submitted work and stall the pipeline for that frame's
+    // remaining GPU time. If a histogram is still in flight at this point
+    // (e.g. the renderer skipped frames), consume it now if ready, otherwise
+    // drop it so the new histogram records into a clean buffer.
+    if (obj->peak.buf && !peak_buf_poll_update(gpu, obj))
+        pl_buf_destroy(gpu, &obj->peak.buf);
     static const struct peak_buf_data zero = {0};
 
 retry_ssbo:
@@ -1590,7 +1595,7 @@ bool pl_get_detected_hdr_metadata(const pl_shader_obj state,
         return false;
 
     struct sh_color_map_obj *obj = state->priv;
-    update_peak_buf(state->gpu, obj, false);
+    peak_buf_poll_update(state->gpu, obj);
     if (!obj->peak.avg_pq)
         return false;
 

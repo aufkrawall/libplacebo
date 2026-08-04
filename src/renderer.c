@@ -422,7 +422,6 @@ struct pass_state {
     bool *fbos_used;
     bool need_peak_fbo; // need indirection for peak detection
     bool peak_detect_pending; // histogram recorded; flush after its dispatch
-    bool peak_early; // histogram already recorded+flushed from the raw planes
 
     // Map of acquired frames
     struct {
@@ -1399,14 +1398,6 @@ static void hdr_update_peak(struct pass_state *pass)
     if (params->lut && params->lut_type == PL_LUT_CONVERSION)
         goto cleanup; // LUT handles tone mapping
 
-    if (!pass->fbofmt[4] && !params->peak_detect_params->allow_delayed) {
-        PL_WARN(rr, "Disabling peak detection because "
-                "`pl_peak_detect_params.allow_delayed` is false, but lack of "
-                "FBOs forces the result to be delayed.");
-        rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
-        goto cleanup;
-    }
-
     bool ok = pl_shader_detect_peak(img_sh(pass, &pass->img), pass->img.color,
                                     &rr->tone_map_state, params->peak_detect_params);
     if (!ok) {
@@ -1415,7 +1406,12 @@ static void hdr_update_peak(struct pass_state *pass)
         goto cleanup;
     }
 
-    pass->need_peak_fbo = !params->peak_detect_params->allow_delayed;
+    // The histogram is consumed asynchronously (see pl_peak_detect_flush), so
+    // the FBO indirection that upstream uses to keep a synchronous same-frame
+    // readback affordable is not required. Keep it only when explicitly
+    // requested via `allow_delayed` (and only when FBOs exist at all).
+    pass->need_peak_fbo = !params->peak_detect_params->allow_delayed &&
+                          !!pass->fbofmt[4];
     pass->peak_detect_pending = true;
     return;
 
@@ -1425,10 +1421,10 @@ cleanup:
     pl_reset_detected_peak(rr->tone_map_state);
 }
 
-// Consume the peak histogram now that the dispatch containing it has been
-// submitted, so the readback only waits for that dispatch (see
-// pl_peak_detect_flush). No-op unless peak detection recorded a histogram
-// in this pass.
+// Opportunistically consume the peak histogram recorded by the most recent
+// dispatch (see pl_peak_detect_flush). This never blocks: if the readback is
+// still in flight it is left for a later call. No-op unless peak detection
+// recorded a histogram in this pass.
 static void pass_peak_flush(struct pass_state *pass)
 {
     if (!pass->peak_detect_pending)
@@ -1450,121 +1446,6 @@ struct plane_state {
     pl_fmt fmt; // per-plane format after merge
     float plane_w, plane_h; // logical plane dimensions
 };
-
-// Record the HDR peak histogram from the raw (pre-deband) reference plane in
-// a dedicated early dispatch, and flush it immediately. The readback then
-// only waits for this cheap sampling dispatch instead of the deband pass,
-// which keeps the synchronous current-frame peak affordable on swapchains
-// with a small present queue (where the VO thread has to stay well under one
-// vsync of non-queued work per frame). The deband does not materially change
-// the luminance percentiles the peak detection measures, and for YCbCr
-// content sampling the luma plane alone yields the same luminance as the
-// decoded composite (the RGB->Y luma coefficients sum to 1).
-static void hdr_update_peak_early(struct pass_state *pass,
-                                  struct plane_state *planes)
-{
-    const struct pl_render_params *params = pass->params;
-    pl_renderer rr = pass->rr;
-    const struct pl_frame *image = &pass->image;
-
-    if (!params->peak_detect_params || !pl_color_space_is_hdr(&image->color))
-        goto cleanup;
-    if (rr->errors & PL_RENDER_ERR_PEAK_DETECT)
-        goto cleanup;
-    if (pass->fbofmt[4] && !(pass->fbofmt[4]->caps & PL_FMT_CAP_STORABLE))
-        goto cleanup;
-    if (!rr->gpu->limits.max_ssbo_size)
-        goto cleanup;
-
-    float max_peak = pl_color_transfer_nominal_peak(image->color.transfer) *
-                     PL_COLOR_SDR_WHITE;
-    if (image->color.transfer == PL_COLOR_TRC_HLG)
-        max_peak = image->color.hdr.max_luma;
-    if (max_peak <= pass->target.color.hdr.max_luma + 1e-6)
-        goto cleanup; // no adaptation needed
-    if (image->color.hdr.avg_pq_y)
-        goto cleanup; // DV metadata already present
-
-    enum pl_hdr_metadata_type metadata = PL_HDR_METADATA_ANY;
-    if (params->color_map_params)
-        metadata = params->color_map_params->metadata;
-    if (metadata && metadata != PL_HDR_METADATA_CIE_Y)
-        goto cleanup; // metadata will be unused
-
-    const struct pl_color_map_params *cpars = params->color_map_params;
-    bool uses_ootf = cpars && cpars->tone_mapping_function == &pl_tone_map_st2094_40;
-    if (uses_ootf && image->color.hdr.ootf.num_anchors)
-        goto cleanup; // HDR10+ OOTF is being used
-    if (params->lut && params->lut_type == PL_LUT_CONVERSION)
-        goto cleanup; // LUT handles tone mapping
-
-    struct plane_state *ref = &planes[pass->src_ref];
-    pl_tex tex = ref->img.tex ? ref->img.tex : ref->plane.texture;
-    if (!ref->type || !tex)
-        goto cleanup;
-
-    pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
-
-    pl_tex scratch = get_fbo(pass, tex->params.w, tex->params.h,
-                             pass->fbofmt[4], 4, "peak detection (raw)");
-    if (!scratch)
-        goto cleanup;
-
-    // The dispatch only needs a scratch target of the plane size; its color
-    // output is discarded. Release the FBO again so the main pipeline can
-    // reuse the slot (keeps the pool from growing an extra full-size
-    // intermediate).
-    pl_shader_sample_direct(sh, pl_sample_src(
-        .tex = tex,
-        .address_mode = ref->plane.address_mode,
-        .components = ref->plane.components,
-        .scale = pl_color_repr_normalize(&ref->img.repr),
-    ));
-
-    if (ref->type == PLANE_LUMA) {
-        // YCbCr content: the luma plane alone carries the luminance. Since
-        // the RGB->Y luma coefficients sum to 1, replicating the luma across
-        // all channels reproduces the decoded luma exactly.
-        GLSL("color.rgb = vec3(color.r); \n");
-    }
-
-    if (!pl_shader_detect_peak(sh, image->color, &rr->tone_map_state,
-                               params->peak_detect_params))
-    {
-        PL_WARN(rr, "Failed creating HDR peak detection shader.. disabling");
-        rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
-        goto cleanup;
-    }
-
-    bool ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
-        .shader = &sh,
-        .target = scratch,
-    ));
-
-    for (int i = 0; i < rr->fbos[pass->info.stage].num; i++) {
-        if (rr->fbos[pass->info.stage].elem[i] == scratch) {
-            pass->fbos_used[i] = false;
-            break;
-        }
-    }
-
-    if (!ok) {
-        PL_WARN(rr, "Failed dispatching early peak detection.. disabling");
-        rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
-        goto cleanup;
-    }
-
-    // Consume the histogram now; the readback only waits for the early
-    // sampling dispatch.
-    pl_peak_detect_flush(rr->gpu, rr->tone_map_state);
-    pass->peak_early = true;
-    return;
-
-cleanup:
-    // No peak detection required or supported, so clean up the state to avoid
-    // confusing it with later frames where peak detection is enabled again
-    pl_reset_detected_peak(rr->tone_map_state);
-}
 
 static const char *plane_type_names[] = {
     [PLANE_INVALID] = "invalid",
@@ -2141,12 +2022,6 @@ static bool pass_read_image(struct pass_state *pass)
     if (!pl_color_system_is_ycbcr_like(image->repr.sys))
         neutral_chroma = neutral_luma;
 
-    // Record the HDR peak histogram from the raw planes up front, so the
-    // readback only waits for this cheap dispatch instead of the deband
-    // (see hdr_update_peak_early). The fused recording in pass_scale_main is
-    // skipped when this succeeded.
-    hdr_update_peak_early(pass, planes);
-
     // Compute the sampling rc of each plane
     for (int i = 0; i < image->num_planes; i++) {
         struct plane_state *st = &planes[i];
@@ -2449,15 +2324,13 @@ static bool pass_scale_main(struct pass_state *pass)
     bool use_sigmoid = info.dir == SAMPLER_UP && params->sigmoid_params;
     bool use_linear  = info.dir == SAMPLER_DOWN;
 
-    // Record the HDR peak histogram before the scaler, for all scale
-    // directions. This puts the histogram into the early (pre-scale)
-    // dispatch, so pass_peak_flush() below only waits for that dispatch
-    // instead of the whole frame's render work. (The histogram measures the
-    // debanded source image; the upscale path already did this.) When the
-    // raw-plane early recording in pass_read_image succeeded, there is
-    // nothing left to do here.
-    if (!pass->peak_early)
-        hdr_update_peak(pass);
+    // Record the HDR peak histogram before the scaler. The recording lands in
+    // the image's own dispatch (submitted by the img_tex below), so the
+    // histogram is typically ready one flip later; pl_peak_detect_flush()
+    // consumes it asynchronously and never blocks the present path. The
+    // histogram measures the full-resolution debanded composite, which does
+    // not materially differ from the raw source luminance.
+    hdr_update_peak(pass);
 
     // We need to enable the full rendering pipeline if there are any user
     // shaders / hooks that might depend on it.
@@ -4252,17 +4125,16 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
             .repr = f->pre_repr,
             .comps = f->pre_comps,
         };
-        inter_pass.peak_early = true; // histogram was recorded+flushed in PRE
     } else {
         if (!(ok = pass_read_image(&inter_pass)))
             goto error;
 
         if (phase == PL_PREPARE_PRE) {
-            // Render the composite (deband/chroma scaling/color decode/peak)
-            // into the renderer's dedicated pre-stage texture and remember
-            // the state for the POST phase. The readback of the peak
-            // histogram (inside pass_read_image) only waited for the early
-            // histogram dispatch, so this stays well under a vsync.
+            // Render the composite (deband/chroma scaling/color decode) into
+            // the renderer's dedicated pre-stage texture and remember the
+            // state for the POST phase. The peak histogram is recorded in the
+            // POST phase instead, where its dispatch is submitted first and
+            // consumed asynchronously (see pass_scale_main/pass_peak_flush).
             pl_tex pre = rr->pre_tex;
             if (!pre || pre->params.w != inter_pass.img.w ||
                 pre->params.h != inter_pass.img.h ||
