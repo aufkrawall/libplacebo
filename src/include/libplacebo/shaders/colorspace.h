@@ -231,6 +231,19 @@ PL_API bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
                                   pl_shader_obj *state,
                                   const struct pl_peak_detect_params *params);
 
+// Variant of `pl_shader_detect_peak` that samples a raw texture directly in
+// the compute kernel instead of consuming an existing color input. This is
+// intended for recording the histogram from an early (pre-deband) plane via
+// `pl_dispatch_compute`, with `scale` being the plane normalization
+// (`pl_color_repr_normalize`) and `luma` indicating a single-channel YCbCr
+// luma plane (replicated across RGB, as the luma coefficients sum to 1).
+// The shader must not already have a color input; it must be dispatched with
+// a grid covering the texture.
+PL_API bool pl_shader_detect_peak_tex(pl_shader sh, pl_tex tex, float scale,
+                                      bool luma, struct pl_color_space csp,
+                                      pl_shader_obj *state,
+                                      const struct pl_peak_detect_params *params);
+
 // Try to consume the histogram recorded by the most recent
 // `pl_shader_detect_peak` call and update the smoothed peak state. This never
 // blocks: the readback is only performed once the histogram is ready, so it

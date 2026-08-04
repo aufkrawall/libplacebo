@@ -1354,13 +1354,16 @@ void pl_peak_detect_flush(pl_gpu gpu, pl_shader_obj state)
     peak_buf_poll_update(gpu, obj);
 }
 
-bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
-                           pl_shader_obj *state,
-                           const struct pl_peak_detect_params *params)
+// Shared implementation of `pl_shader_detect_peak` and
+// `pl_shader_detect_peak_tex`. The shader must already produce `color` (via
+// a color input or the sampling emitted by the tex variant) before this runs,
+// so it can be used both as a subpass of a larger pipeline and as a standalone
+// compute dispatch (via `pl_dispatch_compute`).
+static bool detect_peak_common(pl_shader sh, struct pl_color_space csp,
+                               pl_shader_obj *state,
+                               const struct pl_peak_detect_params *params)
 {
     params = PL_DEF(params, &pl_peak_detect_default_params);
-    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
-        return false;
 
     pl_gpu gpu = SH_GPU(sh);
     if (!gpu || gpu->limits.max_ssbo_size < sizeof(struct peak_buf_data)) {
@@ -1586,6 +1589,52 @@ retry_ssbo:
     }
 
     return true;
+}
+
+bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
+                           pl_shader_obj *state,
+                           const struct pl_peak_detect_params *params)
+{
+    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+        return false;
+
+    return detect_peak_common(sh, csp, state, params);
+}
+
+bool pl_shader_detect_peak_tex(pl_shader sh, pl_tex tex, float scale, bool luma,
+                               struct pl_color_space csp, pl_shader_obj *state,
+                               const struct pl_peak_detect_params *params)
+{
+    if (sh->failed)
+        return false;
+
+    // Sample the raw plane texture directly in the compute kernel, using the
+    // same normalization the renderer applies to its own sampling. The
+    // per-invocation position is derived from gl_GlobalInvocationID when this
+    // shader is dispatched via `pl_dispatch_compute`, so this yields exactly
+    // the values the fragment path would sample.
+    sh_desc(sh, (struct pl_shader_desc) {
+        .desc = {
+            .name   = "PeakTex",
+            .type   = PL_DESC_SAMPLED_TEX,
+            .access = PL_DESC_ACCESS_READONLY,
+        },
+        .binding.object = tex,
+    });
+
+    GLSL("vec2 peak_pos = (vec2(gl_GlobalInvocationID.xy) + 0.5) / \n"
+         "                vec2(textureSize(PeakTex, 0));          \n"
+         "vec4 color = vec4("$") * textureLod(PeakTex, peak_pos, 0.0); \n",
+         SH_FLOAT(scale));
+    if (luma) {
+        // YCbCr content: the luma plane alone carries the luminance. Since the
+        // RGB->Y luma coefficients sum to 1, replicating the luma across all
+        // channels reproduces the decoded luma exactly.
+        GLSL("color.rgb = vec3(color.r); \n");
+    }
+
+    sh->output = PL_SHADER_SIG_COLOR;
+    return detect_peak_common(sh, csp, state, params);
 }
 
 bool pl_get_detected_hdr_metadata(const pl_shader_obj state,

@@ -887,10 +887,16 @@ PL_API bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *image
 // - `PL_PREPARE_POST`: resume the pre-rendered frame: downscale and tone map
 //   the pre-stage composite into the frame cache. Falls back to the full
 //   pipeline if no PRE stage exists for the frame.
+// - `PL_PREPARE_PEAK`: only record the HDR peak histogram for the earliest
+//   frame in the mix, from its raw source plane, in an early compute dispatch
+//   submitted before any POST/PRE work of this flip. The next POST phase
+//   consumes it, so its tone map uses the same frame's peak (zero delay)
+//   without blocking on a readback. No cache state is touched.
 PL_API enum pl_prepare_phase {
     PL_PREPARE_FULL = 0,
     PL_PREPARE_PRE,
     PL_PREPARE_POST,
+    PL_PREPARE_PEAK,
 };
 
 // Pre-render the given frames into the renderer's internal frame cache,

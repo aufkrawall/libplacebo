@@ -422,6 +422,7 @@ struct pass_state {
     bool *fbos_used;
     bool need_peak_fbo; // need indirection for peak detection
     bool peak_detect_pending; // histogram recorded; flush after its dispatch
+    bool peak_early; // histogram already recorded for this frame (PEAK phase)
 
     // Map of acquired frames
     struct {
@@ -1433,6 +1434,98 @@ static void pass_peak_flush(struct pass_state *pass)
     pl_peak_detect_flush(pass->rr->gpu, pass->rr->tone_map_state);
 }
 
+static int frame_ref(const struct pl_frame *frame);
+
+// Record the HDR peak histogram from the raw reference plane of the next
+// frame, in a dedicated early compute dispatch. This is called at the very
+// start of the flip's prepare work (before any POST/PRE submissions), so the
+// histogram lands at the head of the GPU queue and completes long before the
+// next POST phase builds its tone map - which lets that tone map use the same
+// frame's peak (zero delay) without ever blocking on a readback. The deband
+// does not materially change the luminance percentiles, and for YCbCr content
+// sampling the luma plane alone yields the same luminance as the decoded
+// composite (the RGB->Y luma coefficients sum to 1).
+static void hdr_record_peak_next(struct pass_state *pass,
+                                 const struct pl_frame *next)
+{
+    const struct pl_render_params *params = pass->params;
+    pl_renderer rr = pass->rr;
+    const struct pl_frame *image = next;
+
+    if (!params->peak_detect_params || !pl_color_space_is_hdr(&image->color))
+        goto cleanup;
+    if (rr->errors & PL_RENDER_ERR_PEAK_DETECT)
+        goto cleanup;
+    if (!rr->gpu->limits.max_ssbo_size)
+        goto cleanup;
+
+    float max_peak = pl_color_transfer_nominal_peak(image->color.transfer) *
+                     PL_COLOR_SDR_WHITE;
+    if (image->color.transfer == PL_COLOR_TRC_HLG)
+        max_peak = image->color.hdr.max_luma;
+    if (max_peak <= pass->target.color.hdr.max_luma + 1e-6)
+        goto cleanup; // no adaptation needed
+    if (image->color.hdr.avg_pq_y)
+        goto cleanup; // DV metadata already present
+
+    enum pl_hdr_metadata_type metadata = PL_HDR_METADATA_ANY;
+    if (params->color_map_params)
+        metadata = params->color_map_params->metadata;
+    if (metadata && metadata != PL_HDR_METADATA_CIE_Y)
+        goto cleanup; // metadata will be unused
+
+    const struct pl_color_map_params *cpars = params->color_map_params;
+    bool uses_ootf = cpars && cpars->tone_mapping_function == &pl_tone_map_st2094_40;
+    if (uses_ootf && image->color.hdr.ootf.num_anchors)
+        goto cleanup; // HDR10+ OOTF is being used
+    if (params->lut && params->lut_type == PL_LUT_CONVERSION)
+        goto cleanup; // LUT handles tone mapping
+
+    int ref = frame_ref(image);
+    const struct pl_plane *plane = &image->planes[ref];
+    pl_tex tex = plane->texture;
+    if (!tex)
+        goto cleanup;
+
+    enum plane_type ptype = detect_plane_type(plane, &image->repr);
+    if (ptype != PLANE_LUMA && ptype != PLANE_RGB && ptype != PLANE_XYZ)
+        goto cleanup;
+
+    struct pl_color_repr repr = image->repr;
+    float scale = pl_color_repr_normalize(&repr);
+
+    pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
+    bool ok = pl_shader_detect_peak_tex(sh, tex, scale, ptype == PLANE_LUMA,
+                                        image->color, &rr->tone_map_state,
+                                        params->peak_detect_params);
+    if (!ok) {
+        PL_WARN(rr, "Failed creating HDR peak detection shader.. disabling");
+        rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
+        goto cleanup;
+    }
+
+    ok = pl_dispatch_compute(rr->dp, pl_dispatch_compute_params(
+        .shader = &sh,
+        .dispatch_size = {
+            (tex->params.w + 15) / 16,
+            (tex->params.h + 15) / 16,
+            1,
+        },
+    ));
+    if (!ok) {
+        PL_WARN(rr, "Failed dispatching early peak detection.. disabling");
+        rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
+        goto cleanup;
+    }
+
+    return;
+
+cleanup:
+    // No peak detection required or supported, so clean up the state to avoid
+    // confusing it with later frames where peak detection is enabled again
+    pl_reset_detected_peak(rr->tone_map_state);
+}
+
 bool pl_renderer_get_hdr_metadata(pl_renderer rr,
                                   struct pl_hdr_metadata *metadata)
 {
@@ -2324,13 +2417,15 @@ static bool pass_scale_main(struct pass_state *pass)
     bool use_sigmoid = info.dir == SAMPLER_UP && params->sigmoid_params;
     bool use_linear  = info.dir == SAMPLER_DOWN;
 
-    // Record the HDR peak histogram before the scaler. The recording lands in
-    // the image's own dispatch (submitted by the img_tex below), so the
-    // histogram is typically ready one flip later; pl_peak_detect_flush()
-    // consumes it asynchronously and never blocks the present path. The
-    // histogram measures the full-resolution debanded composite, which does
-    // not materially differ from the raw source luminance.
-    hdr_update_peak(pass);
+    // Record the HDR peak histogram before the scaler. In the PRE/POST
+    // prepare pipeline this is normally skipped (`peak_early`): the histogram
+    // was already recorded for this frame by the PEAK phase from the raw
+    // source planes, one flip ahead of its POST. This fused recording remains
+    // as the fallback for lazy fills (cache misses, legacy paths), where it
+    // measures the full-resolution debanded composite; pl_peak_detect_flush()
+    // consumes it asynchronously and never blocks the present path.
+    if (!pass->peak_early)
+        hdr_update_peak(pass);
 
     // We need to enable the full rendering pipeline if there are any user
     // shaders / hooks that might depend on it.
@@ -2395,7 +2490,6 @@ static bool pass_scale_main(struct pass_state *pass)
     src.tex = img_tex(pass, img);
     if (!src.tex)
         return false;
-    pass_peak_flush(pass);
     pass->need_peak_fbo = false;
 
     pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
@@ -2595,7 +2689,7 @@ static void pass_convert_colors(struct pass_state *pass)
 
         if (pass->need_peak_fbo && !img_tex(pass, img))
             return;
-        pass_peak_flush(pass); // no-op if already flushed in the scaler
+        pass_peak_flush(pass); // consume the histogram recorded by the PEAK phase
 
         // generate HDR feature map if required
         pl_tex feature_map = get_feature_map(pass);
@@ -4125,6 +4219,11 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
             .repr = f->pre_repr,
             .comps = f->pre_comps,
         };
+        // The peak histogram for this frame was already recorded by the PEAK
+        // phase (raw source plane, one flip ahead), so skip the fused
+        // recording in pass_scale_main. The tone map below consumes that
+        // histogram - the same frame's peak, zero delay.
+        inter_pass.peak_early = true;
     } else {
         if (!(ok = pass_read_image(&inter_pass)))
             goto error;
@@ -4655,6 +4754,17 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
         out_h = abs(pl_rect_h(pass.dst_rect));
     if (!out_w || !out_h)
         goto fallback;
+
+    if (phase == PL_PREPARE_PEAK) {
+        // Record the peak histogram for the earliest frame in the mix in an
+        // early compute dispatch, submitted before any POST/PRE work of this
+        // flip. The next POST phase consumes it, so its tone map uses the
+        // same frame's peak (zero delay) without any blocking readback.
+        hdr_record_peak_next(&pass, images->frames[0]);
+        pass_uninit(&pass);
+        pl_tex_destroy(rr->gpu, &tmp);
+        return true;
+    }
 
     for (int i = 0; i < images->num_frames; i++) {
         uint64_t sig = images->signatures[i];
