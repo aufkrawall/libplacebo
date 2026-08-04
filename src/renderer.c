@@ -1491,8 +1491,26 @@ static void hdr_update_peak_early(struct pass_state *pass,
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         goto cleanup;
 
-    pl_shader_sample_direct(sh, pl_sample_src(
+    // The histogram is a statistical measure (percentile of the luma
+    // distribution), so a half-resolution strided sample is equivalent for
+    // the measured peak while costing ~1/4 of the sampling work. This keeps
+    // the early dispatch cheap enough to fit the depth-2 present budget.
+    pl_tex scratch = get_fbo(pass, PL_MAX(1, tex->params.w / 2),
+                             PL_MAX(1, tex->params.h / 2),
+                             pass->fbofmt[4], 4, "peak detection (raw)");
+    if (!scratch)
+        goto cleanup;
+
+    // Nearest (not bilinear) sampling: a box-average would attenuate the
+    // brightest pixels, which is exactly what the peak detection must see.
+    pl_shader_sample_nearest(sh, pl_sample_src(
         .tex = tex,
+        .rect = (pl_rect2df) {
+            .x0 = 0.0,
+            .y0 = 0.0,
+            .x1 = (float) tex->params.w,
+            .y1 = (float) tex->params.h,
+        },
         .address_mode = ref->plane.address_mode,
         .components = ref->plane.components,
         .scale = pl_color_repr_normalize(&ref->img.repr),
@@ -1513,15 +1531,9 @@ static void hdr_update_peak_early(struct pass_state *pass,
         goto cleanup;
     }
 
-    // The dispatch only needs a scratch target of the plane size; its color
-    // output is discarded. Release the FBO again so the main pipeline can
-    // reuse the slot (keeps the pool from growing an extra full-size
-    // intermediate).
-    pl_tex scratch = get_fbo(pass, tex->params.w, tex->params.h,
-                             pass->fbofmt[4], 4, "peak detection (raw)");
-    if (!scratch)
-        goto cleanup;
-
+    // The dispatch's color output is discarded; release the FBO again so the
+    // main pipeline can reuse the slot (keeps the pool from growing an extra
+    // full-size intermediate).
     bool ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
         .shader = &sh,
         .target = scratch,
