@@ -191,11 +191,11 @@ static bool apply_color_config(pl_swapchain sw,
     DXGI_FORMAT old_format = p->format;
     DXGI_COLOR_SPACE_TYPE old_color_space = p->color_space;
     DXGI_FORMAT format = pick_format(p, hint);
-    if (!resize_buffers(sw, 0, 0, format) && format != p->format) {
-        PL_WARN(sw, "Falling back to the existing D3D12 swapchain format");
-        format = p->format;
-    }
 
+    // The hint arrives once per presented frame, and is the same value on
+    // almost all of them. Decide the configuration first and only touch DXGI
+    // when something actually changes: SetColorSpace1() and especially
+    // SetHDRMetaData() are driver/DWM round-trips, not cheap setters.
     DXGI_COLOR_SPACE_TYPE color_space =
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     if (p->params.color_space != DXGI_COLOR_SPACE_CUSTOM) {
@@ -217,6 +217,26 @@ static bool apply_color_config(pl_swapchain sw,
         color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
     struct pl_color_space output = output_color_space(color_space, hint);
+
+    if (!initial && format == p->format && color_space == p->color_space &&
+        pl_color_space_equal(&output, &p->output_csp))
+        return true;
+
+    if (!resize_buffers(sw, 0, 0, format) && format != p->format) {
+        PL_WARN(sw, "Falling back to the existing D3D12 swapchain format");
+        format = p->format;
+        // The color space was picked for the format that could not be
+        // created; re-derive it, and let the checks below sort out a
+        // combination the swapchain does not support.
+        if (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
+            format != DXGI_FORMAT_R10G10B10A2_UNORM)
+        {
+            PL_WARN(sw, "HDR10 requires an RGB10_A2 swapchain; "
+                    "falling back to SDR");
+            color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            output = output_color_space(color_space, hint);
+        }
+    }
 
     if (!check_color_space(p, color_space)) {
         PL_WARN(sw, "DXGI color space %d is unavailable; falling back to SDR",
