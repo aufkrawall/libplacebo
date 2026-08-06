@@ -140,6 +140,7 @@ struct pl_renderer_t {
     struct cached_frame synth;
     pl_tex synth_tex; // its pre-stage composite
     uint64_t synth_key;
+    uint64_t synth_group; // vsync group it was rendered for, 0 if uncapped
     struct pl_color_space synth_target_color;
 
     // Signature of the frame whose HDR peak histogram was recorded by the
@@ -424,6 +425,7 @@ void pl_renderer_flush_frames(pl_renderer rr)
     pre_release_all(rr);
     rr->peak_sig = 0;
     rr->synth_key = 0;
+    rr->synth_group = 0;
     rr->synth.pre_ready = false;
 }
 
@@ -4594,6 +4596,37 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
         return MIX_SYNTH_FAILED;
     const float phase = -t0 / (t1 - t0);
 
+    // Cap the synthesis ratio by presenting one image for every `k` vsyncs.
+    // The grouping is in display time, so the cadence stays uniform no matter
+    // where source frame boundaries fall; the vsyncs after a group's first
+    // reuse its image, which is what makes the cap a cost saving rather than
+    // just a smoothness reduction.
+    //
+    // `vsync_duration` is the vsync period in source-frame units, so its
+    // reciprocal is the highest ratio this display grid can offer.
+    uint64_t group = 0;
+    if (synth->max_ratio > 0 && images->vsync_duration > 0) {
+        const float ratio = 1.0f / images->vsync_duration;
+        if (ratio > synth->max_ratio) {
+            const unsigned k = (unsigned) ceilf(ratio / synth->max_ratio);
+            group = k > 1 ? synth->vsync_index / k : 0;
+        }
+    }
+
+    // Hold the group's image without touching the pipeline: not paying for the
+    // repeated vsyncs is the entire point of capping the ratio.
+    if (group && rr->synth_group == group && rr->synth_key && rr->synth.tex &&
+        rr->synth.tex->params.w == out_w && rr->synth.tex->params.h == out_h &&
+        pl_color_space_equal(&rr->synth_target_color, &ptarget->color))
+    {
+        for (int i = 0; i < rr->frames.num; i++) {
+            if (rr->frames.elem[i].signature == images->signatures[pi] ||
+                rr->frames.elem[i].signature == images->signatures[ni])
+                rr->frames.elem[i].evict = false;
+        }
+        return MIX_SYNTH_DONE;
+    }
+
     // Vsyncs landing on a source frame are presented as that frame: no
     // synthesis artifacts where none are needed, and no GPU time spent.
     const float thresh = PL_CLAMP(synth->threshold, 0.0f, 0.5f);
@@ -4745,6 +4778,7 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
         return MIX_SYNTH_FAILED;
 
     rr->synth_key = key;
+    rr->synth_group = group;
     rr->synth_target_color = ptarget->color;
     PL_TRACE(rr, "Synthesized frame between 0x%llx and 0x%llx at phase %f",
              (unsigned long long) sig[0], (unsigned long long) sig[1], phase);
@@ -5290,11 +5324,23 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
             // cannot have the wrong size.
             const struct pl_plane *refp = &img->planes[frame_ref(img)];
             const struct pre_slot *slot = pre_find(rr, sig);
+            bool have_geometry = refp->texture;
             if (f->pre_ready && f->pre_tex && slot && slot->tex == f->pre_tex &&
-                f->params_hash == par_info.hash &&
-                (!refp->texture || (f->pre_w == refp->texture->params.w &&
-                                    f->pre_h == refp->texture->params.h)))
-                continue;
+                f->params_hash == par_info.hash)
+            {
+                if (!have_geometry) {
+                    // The state that used to crash here. Logged so a test can
+                    // assert the path is actually exercised, rather than
+                    // hoping a timing-dependent crash reproduces.
+                    PL_TRACE(rr, "Pre-stage reuse for 0x%llx: planes not "
+                             "mapped, skipping geometry check",
+                             (unsigned long long) sig);
+                    continue;
+                }
+                if (f->pre_w == refp->texture->params.w &&
+                    f->pre_h == refp->texture->params.h)
+                    continue;
+            }
         } else {
             // Reuse the final cache entry if it is still valid for the
             // current parameters, geometry and colorspace. This mirrors the

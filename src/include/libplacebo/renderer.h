@@ -179,6 +179,28 @@ struct pl_frame_synth {
     // `phase`) present that frame directly instead of synthesizing. 0.0
     // synthesizes everything except exact hits.
     float threshold;
+
+    // Upper bound on the synthesis ratio (unique output images per source
+    // frame). Left at 0 the ratio is whatever the display grid asks for, i.e.
+    // one new image every vsync.
+    //
+    // Above this bound, one image is held for `k` whole vsyncs, so the
+    // achievable ratios are the discrete set `refresh / (k * source_fps)`
+    // rather than a continuum: the effective ratio is the largest of those not
+    // exceeding `max_ratio`. Holding for whole vsyncs is what keeps the cadence
+    // uniform, and it is also what bounds the cost, since the vsyncs inside a
+    // group present the *same* image and the scaling and tone mapping that
+    // follow synthesis are therefore paid once per group.
+    float max_ratio;
+
+    // Monotonic display vsync counter, used only to group vsyncs when
+    // `max_ratio` caps the ratio.
+    //
+    // This must be a display-time counter, not anything derived from the
+    // source: a grid anchored per source frame restarts at every frame
+    // boundary, which places the synthesized image at an irregular offset and
+    // reintroduces exactly the judder this whole model exists to avoid.
+    uint64_t vsync_index;
 };
 
 // Represents the options used for rendering. These affect the quality of
