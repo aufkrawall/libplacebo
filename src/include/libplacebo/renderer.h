@@ -125,6 +125,62 @@ struct pl_render_info {
     int count;
 };
 
+// One endpoint of a frame synthesis call: the pre-stage composite of a source
+// frame, i.e. the result of plane merging, debanding and chroma scaling, at
+// source resolution and still in the source's own representation and transfer
+// function. Scaling, color decoding and tone mapping have not run yet.
+struct pl_synth_frame {
+    // Owned by the renderer. The callback may sample it but must not write to
+    // it, free it, or retain it past the call.
+    pl_tex tex;
+
+    // Geometry and colorimetry `tex` was rendered with. `repr` is typically
+    // still YUV; a callback working in RGB must decode it itself.
+    pl_rect2df rect;
+    struct pl_color_space color;
+    struct pl_color_repr repr;
+    int comps;
+
+    // Signature of the source frame this composite belongs to.
+    uint64_t signature;
+};
+
+struct pl_synth_params {
+    // The frames to interpolate between: `prev` sits at phase 0.0 and `next`
+    // at phase 1.0. Both are guaranteed to have the same dimensions, format,
+    // representation and color space.
+    struct pl_synth_frame prev;
+    struct pl_synth_frame next;
+
+    // Where between them to synthesize, in the open interval (0.0, 1.0).
+    float phase;
+
+    // Destination, allocated by the renderer with the same dimensions and
+    // format as the inputs. The callback must write every pixel.
+    pl_tex out;
+};
+
+// Frame synthesis: generates a new intermediate frame between two source
+// frames, replacing the linear frame mixer in `pl_render_image_mix`.
+//
+// Unlike `frame_mixer`, which blends frames that have already been scaled and
+// tone mapped, this hook runs on the pre-stage composites and produces another
+// composite, which is then rendered through the ordinary scaling and tone
+// mapping path. Real and synthesized frames therefore traverse an identical
+// pipeline, and the synthesized frame is upstream of `draw_overlays`, so image
+// overlays are never interpolated.
+struct pl_frame_synth {
+    // Returning false makes the renderer fall back to the nearest source frame
+    // for this vsync, which is always safe.
+    bool (*synth)(void *priv, const struct pl_synth_params *params);
+    void *priv;
+
+    // Vsyncs landing within this distance of a source frame (in units of
+    // `phase`) present that frame directly instead of synthesizing. 0.0
+    // synthesizes everything except exact hits.
+    float threshold;
+};
+
 // Represents the options used for rendering. These affect the quality of
 // the result.
 struct pl_render_params {
@@ -362,6 +418,12 @@ struct pl_render_params {
     // Note: `info` is only valid until this function returns.
     void (*info_callback)(void *priv, const struct pl_render_info *info);
     void *info_priv;
+
+    // Replaces the linear frame mixer with a caller-supplied frame
+    // synthesizer. See `struct pl_frame_synth`. When set, `frame_mixer` is
+    // ignored and `pl_render_image_mix` renders exactly one frame - real or
+    // synthesized - per call.
+    const struct pl_frame_synth *frame_synth;
 
     // --- Deprecated/removed fields
     PL_DEPRECATED_IN(v6.254) bool allow_delayed_peak_detect; // moved to pl_peak_detect_params

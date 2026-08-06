@@ -48,6 +48,9 @@ struct cached_frame {
     struct pl_color_repr pre_repr;
     pl_rect2df pre_rect;
     bool pre_ready;
+    // `pre_tex` is caller-owned rather than a pool slot, so its validity is
+    // not tied to a signature. Only set for the synthesized frame.
+    bool pre_external;
 };
 
 // A pre-stage composite and the frame it belongs to. See `pre_pool` below.
@@ -126,6 +129,19 @@ struct pl_renderer_t {
     struct pre_slot pre_pool[PRE_POOL_MAX];
     uint64_t pre_seq;
 
+    // While frame synthesis renders one endpoint's composite, the other's must
+    // survive even though the pool has no free slot. `pre_acquire` never
+    // evicts this signature.
+    uint64_t pre_pin;
+
+    // The synthesized frame (`pl_render_params.frame_synth`). Kept out of the
+    // mix cache: it has no source signature, is never reused across vsyncs
+    // except for plain redraws, and must not take part in eviction.
+    struct cached_frame synth;
+    pl_tex synth_tex; // its pre-stage composite
+    uint64_t synth_key;
+    struct pl_color_space synth_target_color;
+
     // Signature of the frame whose HDR peak histogram was recorded by the
     // most recent `PL_PREPARE_PEAK` phase, or 0 if none. The matching POST
     // phase consumes it and skips the fused in-pipeline recording; any other
@@ -163,10 +179,12 @@ enum {
 };
 
 // How many pre-stage composites may be alive at once. Plain playback consumes
-// each composite in the POST phase of the same flip, so one slot is enough.
+// each composite in the POST phase of the same flip, so one slot is enough;
+// frame synthesis needs both of the frames bracketing the vsync. The
+// synthesized composite itself lives in `synth_tex`, not in the pool.
 static int pre_pool_cap(const struct pl_render_params *params)
 {
-    return 1;
+    return params->frame_synth ? 2 : 1;
 }
 
 // Returns the slot holding `sig`'s composite, or NULL if it is gone.
@@ -222,18 +240,25 @@ static struct pre_slot *pre_acquire(pl_renderer rr, uint64_t sig, int cap,
 
     // Prefer re-using this frame's own slot, then a free one, then the least
     // recently used composite.
-    struct pre_slot *slot = pre_find(rr, sig);
+    struct pre_slot *slot = pre_find(rr, sig), *victim = NULL;
     for (int i = 0; i < cap && !slot; i++) {
         if (!rr->pre_pool[i].tex || !rr->pre_pool[i].owner)
             slot = &rr->pre_pool[i];
     }
-    if (!slot) {
-        slot = &rr->pre_pool[0];
-        for (int i = 1; i < cap; i++) {
-            if (rr->pre_pool[i].used < slot->used)
-                slot = &rr->pre_pool[i];
-        }
+    for (int i = 0; i < cap && !slot; i++) {
+        // Fall through to the least recently used composite, but never take
+        // the pinned one - at capacity two there is no free slot while frame
+        // synthesis holds both endpoints, and LRU order alone is too subtle a
+        // thing to rely on for correctness.
+        struct pre_slot *s = &rr->pre_pool[i];
+        if (s->owner && s->owner == rr->pre_pin)
+            continue;
+        if (!victim || s->used < victim->used)
+            victim = s;
     }
+    slot = PL_DEF(slot, victim);
+    if (!slot)
+        return NULL;
 
     // Whoever held this slot loses its composite, including `sig` itself on a
     // re-render; the caller re-publishes the state after the dispatch.
@@ -320,6 +345,8 @@ static void renderer_uninit(pl_renderer rr)
     rr->frames.num = rr->frame_fbos.num = 0;
     for (int i = 0; i < PRE_POOL_MAX; i++)
         pl_tex_destroy(rr->gpu, &rr->pre_pool[i].tex);
+    pl_tex_destroy(rr->gpu, &rr->synth_tex);
+    pl_tex_destroy(rr->gpu, &rr->synth.tex);
     pl_tex_destroy(rr->gpu, &rr->prepare_fbo);
 
     // Free all shader resource objects
@@ -392,9 +419,12 @@ void pl_renderer_flush_frames(pl_renderer rr)
         pl_tex_destroy(rr->gpu, &rr->frames.elem[i].tex);
     rr->frames.num = 0;
     // The cache entries that owned the pre-stage composites and the recorded
-    // peak histogram are gone; do not let a later frame inherit them.
+    // peak histogram are gone; do not let a later frame inherit them. The
+    // synthesized frame interpolated between two of them, so it is stale too.
     pre_release_all(rr);
     rr->peak_sig = 0;
+    rr->synth_key = 0;
+    rr->synth.pre_ready = false;
 }
 
 void pl_renderer_flush_cache(pl_renderer rr)
@@ -4329,7 +4359,10 @@ static struct params_info render_params_info(const struct pl_render_params *para
 
 #define CLEAR(field) field = (PL_TYPEOF(field)) {0}
 
-    // Clear out fields only relevant to pl_render_image_mix
+    // Clear out fields only relevant to pl_render_image_mix. Frame synthesis
+    // changes which frames are rendered, never how an individual one is, so a
+    // cache entry stays valid across enabling or disabling it.
+    CLEAR(params.frame_synth);
     CLEAR(params.frame_mixer);
     CLEAR(params.preserve_mixing_cache);
     CLEAR(params.skip_caching_single_frame);
@@ -4394,10 +4427,11 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
     // it. Anything else (its slot reused for another frame, a texture
     // recreated for new geometry) must fall back to the full pipeline rather
     // than tone map a stale - or freed - composite.
-    const struct pre_slot *pre_slot = pre_find(rr, f->signature);
+    const struct pre_slot *pre_slot =
+        f->pre_external ? NULL : pre_find(rr, f->signature);
     if (phase == PL_PREPARE_POST &&
-        (!f->pre_ready || !f->pre_tex || !pre_slot ||
-         pre_slot->tex != f->pre_tex))
+        (!f->pre_ready || !f->pre_tex ||
+         (!f->pre_external && (!pre_slot || pre_slot->tex != f->pre_tex))))
     {
         f->pre_ready = false;
         f->pre_tex = NULL;
@@ -4521,6 +4555,202 @@ out:
     return ok;
 }
 
+enum mix_synth_result {
+    MIX_SYNTH_DONE,        // `rr->synth` holds the frame to present
+    MIX_SYNTH_PASSTHROUGH, // present the nearest real frame instead
+    MIX_SYNTH_FAILED,      // fall back to the ordinary mixing path
+};
+
+// Frame synthesis path for `pl_render_image_mix`: interpolate between the two
+// source frames bracketing this vsync and render the result through the
+// ordinary POST pipeline, so a synthesized frame is scaled, tone mapped and
+// overlaid exactly like a real one.
+//
+// Every failure mode falls back to presenting a real frame, which is always
+// safe - synthesis may degrade smoothness, never correctness.
+static enum mix_synth_result mix_synth(pl_renderer rr,
+                                       struct pass_state *pass,
+                                       const struct pl_frame_mix *images,
+                                       const struct pl_frame *ptarget,
+                                       uint64_t params_hash,
+                                       int out_w, int out_h)
+{
+    const struct pl_frame_synth *synth = pass->params->frame_synth;
+
+    // Locate the pair bracketing the vsync, which sits at timestamp 0.0.
+    int pi = -1;
+    for (int i = 0; i < images->num_frames; i++) {
+        if (images->timestamps[i] <= 0.0f)
+            pi = i;
+    }
+    if (pi < 0 || pi + 1 >= images->num_frames) {
+        // No future frame yet (startup, EOF, or a queue underrun).
+        return MIX_SYNTH_PASSTHROUGH;
+    }
+    const int ni = pi + 1;
+
+    const float t0 = images->timestamps[pi], t1 = images->timestamps[ni];
+    if (!(t1 > t0))
+        return MIX_SYNTH_FAILED;
+    const float phase = -t0 / (t1 - t0);
+
+    // Vsyncs landing on a source frame are presented as that frame: no
+    // synthesis artifacts where none are needed, and no GPU time spent.
+    const float thresh = PL_CLAMP(synth->threshold, 0.0f, 0.5f);
+    if (phase <= thresh || phase >= 1.0f - thresh)
+        return MIX_SYNTH_PASSTHROUGH;
+
+    const struct pl_frame *img[2] = { images->frames[pi], images->frames[ni] };
+    const uint64_t sig[2] = { images->signatures[pi], images->signatures[ni] };
+
+    // Combining images with different rotations is as infeasible here as it is
+    // for the ordinary mixing path.
+    if (pl_rotation_normalize(img[0]->rotation - img[1]->rotation))
+        return MIX_SYNTH_FAILED;
+    if (!pl_rect2d_eq(img[0]->crop, img[1]->crop))
+        return MIX_SYNTH_FAILED;
+
+    // Resolve both endpoints to cache entries. Growing the array can move it,
+    // so hold indices rather than pointers until every insertion is done.
+    int fi[2];
+    for (int k = 0; k < 2; k++) {
+        fi[k] = -1;
+        for (int j = 0; j < rr->frames.num; j++) {
+            if (rr->frames.elem[j].signature == sig[k]) {
+                fi[k] = j;
+                break;
+            }
+        }
+        if (fi[k] < 0) {
+            PL_ARRAY_GROW(rr, rr->frames);
+            fi[k] = rr->frames.num++;
+            rr->frames.elem[fi[k]] = (struct cached_frame) { .signature = sig[k] };
+        }
+        struct cached_frame *f = &rr->frames.elem[fi[k]];
+        f->evict = false;
+        f->keep = false;
+        f->keep_age = 0;
+    }
+
+    // Make sure both pre-stage composites exist and are current.
+    for (int k = 0; k < 2; k++) {
+        struct cached_frame *f = &rr->frames.elem[fi[k]];
+        const struct pre_slot *slot = pre_find(rr, f->signature);
+        if (f->pre_ready && f->pre_tex && slot && slot->tex == f->pre_tex &&
+            f->params_hash == params_hash)
+            continue;
+
+        // Rendering this endpoint must not evict the other one.
+        rr->pre_pin = sig[1 - k];
+        bool ok = render_frame_cached(PL_PREPARE_PRE, pass, img[k], ptarget, f,
+                                      params_hash, out_w, out_h);
+        rr->pre_pin = 0;
+        if (!ok || !f->pre_ready)
+            return MIX_SYNTH_FAILED;
+    }
+
+    const struct cached_frame *f0 = &rr->frames.elem[fi[0]];
+    const struct cached_frame *f1 = &rr->frames.elem[fi[1]];
+    if (f0->pre_w != f1->pre_w || f0->pre_h != f1->pre_h ||
+        f0->pre_comps != f1->pre_comps ||
+        f0->pre_tex->params.format != f1->pre_tex->params.format)
+        return MIX_SYNTH_FAILED;
+
+    // A plain redraw (OSD change, resize retry) asks for the same synthesized
+    // frame again; re-running the network for it would be pure waste.
+    uint64_t key = 0;
+    pl_hash_merge(&key, sig[0]);
+    pl_hash_merge(&key, sig[1]);
+    pl_hash_merge(&key, (uint64_t) (int64_t) (phase * 65536.0f));
+    pl_hash_merge(&key, params_hash);
+    pl_hash_merge(&key, ((uint64_t) (uint32_t) out_w << 32) | (uint32_t) out_h);
+    if (key && rr->synth_key == key && rr->synth.tex &&
+        rr->synth.tex->params.w == out_w &&
+        rr->synth.tex->params.h == out_h &&
+        pl_color_space_equal(&rr->synth_target_color, &ptarget->color))
+    {
+        PL_TRACE(rr, "Reusing synthesized frame at phase %f", phase);
+        return MIX_SYNTH_DONE;
+    }
+    rr->synth_key = 0;
+
+    // Destination composite for the synthesized frame. Deliberately outside
+    // the pool: it has no source signature to key on, and it must not compete
+    // with the endpoints it was interpolated from.
+    pl_fmt prefmt = f0->pre_tex->params.format;
+    if (!pl_tex_recreate(rr->gpu, &rr->synth_tex, pl_tex_params(
+            .w = f0->pre_w,
+            .h = f0->pre_h,
+            .format = prefmt,
+            .sampleable = true,
+            .renderable = true,
+            .storable = prefmt->caps & PL_FMT_CAP_STORABLE,
+        )))
+        return MIX_SYNTH_FAILED;
+
+    struct pl_synth_params sparams = {
+        .prev = {
+            .tex = f0->pre_tex,
+            .rect = f0->pre_rect,
+            .color = f0->pre_color,
+            .repr = f0->pre_repr,
+            .comps = f0->pre_comps,
+            .signature = sig[0],
+        },
+        .next = {
+            .tex = f1->pre_tex,
+            .rect = f1->pre_rect,
+            .color = f1->pre_color,
+            .repr = f1->pre_repr,
+            .comps = f1->pre_comps,
+            .signature = sig[1],
+        },
+        .phase = phase,
+        .out = rr->synth_tex,
+    };
+
+    if (!synth->synth(synth->priv, &sparams)) {
+        PL_TRACE(rr, "Frame synthesis declined at phase %f", phase);
+        return MIX_SYNTH_PASSTHROUGH;
+    }
+
+    // Hand the synthesized composite to the POST phase as if the PRE phase had
+    // produced it, inheriting the geometry and colorimetry of the endpoints.
+    rr->synth.signature = 0;
+    rr->synth.pre_external = true;
+    rr->synth.pre_ready = true;
+    rr->synth.pre_tex = rr->synth_tex;
+    rr->synth.pre_w = f0->pre_w;
+    rr->synth.pre_h = f0->pre_h;
+    rr->synth.pre_comps = f0->pre_comps;
+    rr->synth.pre_color = f0->pre_color;
+    rr->synth.pre_repr = f0->pre_repr;
+    rr->synth.pre_rect = f0->pre_rect;
+
+    if (!pl_tex_recreate(rr->gpu, &rr->synth.tex, pl_tex_params(
+            .w = out_w,
+            .h = out_h,
+            .format = pass->fbofmt[4],
+            .sampleable = true,
+            .renderable = true,
+            .blit_dst = pass->fbofmt[4]->caps & PL_FMT_CAP_BLITTABLE,
+            .storable = pass->fbofmt[4]->caps & PL_FMT_CAP_STORABLE,
+        )))
+        return MIX_SYNTH_FAILED;
+
+    // Resuming from `pre_external` never touches the pool, so both endpoints
+    // survive for the next vsync, which interpolates between the same pair.
+    if (!render_frame_cached(PL_PREPARE_POST, pass, img[0], ptarget,
+                             &rr->synth, params_hash, out_w, out_h))
+        return MIX_SYNTH_FAILED;
+
+    rr->synth_key = key;
+    rr->synth_target_color = ptarget->color;
+    PL_TRACE(rr, "Synthesized frame between 0x%llx and 0x%llx at phase %f",
+             (unsigned long long) sig[0], (unsigned long long) sig[1], phase);
+    return MIX_SYNTH_DONE;
+}
+
 #define MAX_MIX_FRAMES 16
 
 bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
@@ -4574,6 +4804,30 @@ bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
     for (int i = 0; i < rr->frames.num; i++)
         rr->frames.elem[i].evict = true;
 
+    // Frame synthesis replaces the mixer outright: on success there is exactly
+    // one frame to present and nothing to blend. Both fallbacks (the vsync
+    // lands on a source frame, or synthesis is not possible here) leave the
+    // ordinary path to present a real frame.
+    bool synthesized = false;
+    if (params->frame_synth) {
+        switch (mix_synth(rr, &pass, images, ptarget, par_info.hash,
+                          out_w, out_h))
+        {
+        case MIX_SYNTH_DONE:
+            frames[fidx] = rr->synth;
+            weights[fidx] = 1.0f;
+            wsum = 1.0f;
+            fidx++;
+            synthesized = true;
+            break;
+        case MIX_SYNTH_PASSTHROUGH:
+            break;
+        case MIX_SYNTH_FAILED:
+            PL_TRACE(rr, "Frame synthesis unavailable, presenting a real frame");
+            break;
+        }
+    }
+
     // Blur frame mixer according to vsync ratio (source / display)
     struct pl_filter_config mixer;
     if (params->frame_mixer) {
@@ -4593,7 +4847,7 @@ bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
     // Traverse the input frames and determine/prepare the ones we need
     bool single_frame = !params->frame_mixer || images->num_frames == 1;
 retry:
-    for (int i = 0; i < images->num_frames; i++) {
+    for (int i = 0; !synthesized && i < images->num_frames; i++) {
         uint64_t sig = images->signatures[i];
         float rts = images->timestamps[i];
         const struct pl_frame *img = images->frames[i];
@@ -5025,14 +5279,21 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
         enum pl_prepare_phase fphase = phase;
         if (fphase == PL_PREPARE_PRE) {
             // Reuse the pre-stage if it is still valid for the current
-            // parameters and source geometry - and if this frame still owns
-            // the shared pre-stage texture.
+            // parameters and source geometry - and if a pool slot still holds
+            // this frame's composite.
+            //
+            // A zero-copy frame's plane textures only exist once it has been
+            // acquired, which has not happened at this point, so the geometry
+            // cross-check is only possible for frames that are already mapped.
+            // Skipping it is safe: signatures are never reused across a format
+            // change, so a composite that still belongs to this signature
+            // cannot have the wrong size.
             const struct pl_plane *refp = &img->planes[frame_ref(img)];
             const struct pre_slot *slot = pre_find(rr, sig);
             if (f->pre_ready && f->pre_tex && slot && slot->tex == f->pre_tex &&
                 f->params_hash == par_info.hash &&
-                f->pre_w == refp->texture->params.w &&
-                f->pre_h == refp->texture->params.h)
+                (!refp->texture || (f->pre_w == refp->texture->params.w &&
+                                    f->pre_h == refp->texture->params.h)))
                 continue;
         } else {
             // Reuse the final cache entry if it is still valid for the
