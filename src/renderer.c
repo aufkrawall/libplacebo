@@ -50,6 +50,15 @@ struct cached_frame {
     bool pre_ready;
 };
 
+// A pre-stage composite and the frame it belongs to. See `pre_pool` below.
+struct pre_slot {
+    pl_tex tex;
+    uint64_t owner; // signature of the composite held, 0 if free
+    uint64_t used;  // LRU stamp
+};
+
+#define PRE_POOL_MAX 4
+
 struct sampler {
     pl_shader_obj upscaler_state;
     pl_shader_obj downscaler_state;
@@ -100,18 +109,22 @@ struct pl_renderer_t {
     PL_ARRAY(uint32_t) osd_indices;
     struct pl_vertex_attrib osd_attribs[3];
 
-    // Dedicated pre-stage texture for the split (ahead-of-time) prepare:
-    // holds the debanded / chroma-scaled composite at source resolution
-    // between the PRE and POST phases. Not part of the FBO pool (its content
-    // must survive intervening passes).
+    // Pre-stage texture pool for the split (ahead-of-time) prepare: holds the
+    // debanded / chroma-scaled composite at source resolution between the PRE
+    // and POST phases. Not part of the FBO pool (the content must survive
+    // intervening passes).
     //
-    // There is exactly one such texture, so it can only ever hold the
-    // composite of a single frame. `pre_owner` records whose composite that
-    // is; a cached frame's `pre_ready` is only meaningful while its signature
-    // still matches. Without this, a second PRE in the same flip would
-    // silently hand the newer frame's composite to the older frame's POST.
-    pl_tex pre_tex;
-    uint64_t pre_owner;
+    // Each slot records whose composite it holds; a cached frame's `pre_ready`
+    // is only meaningful while some slot still owns its signature. Without
+    // that check a second PRE in the same flip would silently hand the newer
+    // frame's composite to the older frame's POST.
+    //
+    // Only `pre_pool_cap()` slots are used per pass - one for plain playback,
+    // more when frame synthesis needs several composites alive at once. These
+    // are full source-resolution textures, so unused slots are released rather
+    // than kept around.
+    struct pre_slot pre_pool[PRE_POOL_MAX];
+    uint64_t pre_seq;
 
     // Signature of the frame whose HDR peak histogram was recorded by the
     // most recent `PL_PREPARE_PEAK` phase, or 0 if none. The matching POST
@@ -148,6 +161,114 @@ enum {
     ICC_IMAGE,
     ICC_TARGET
 };
+
+// How many pre-stage composites may be alive at once. Plain playback consumes
+// each composite in the POST phase of the same flip, so one slot is enough.
+static int pre_pool_cap(const struct pl_render_params *params)
+{
+    return 1;
+}
+
+// Returns the slot holding `sig`'s composite, or NULL if it is gone.
+static struct pre_slot *pre_find(pl_renderer rr, uint64_t sig)
+{
+    if (!sig)
+        return NULL;
+    for (int i = 0; i < PRE_POOL_MAX; i++) {
+        struct pre_slot *s = &rr->pre_pool[i];
+        if (s->tex && s->owner == sig) {
+            s->used = ++rr->pre_seq;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+// Drop every cached frame's reference to `tex`, whose content is about to be
+// overwritten or freed.
+static void pre_orphan(pl_renderer rr, pl_tex tex)
+{
+    if (!tex)
+        return;
+    for (int i = 0; i < rr->frames.num; i++) {
+        struct cached_frame *f = &rr->frames.elem[i];
+        if (f->pre_tex == tex) {
+            f->pre_ready = false;
+            f->pre_tex = NULL;
+        }
+    }
+}
+
+// Pick the slot to render `sig`'s composite into. Slots outside `cap`, and any
+// slot whose texture no longer matches the requested geometry, are released -
+// a resize or format switch invalidates every composite anyway.
+static struct pre_slot *pre_acquire(pl_renderer rr, uint64_t sig, int cap,
+                                    int w, int h, pl_fmt fmt)
+{
+    cap = PL_CLAMP(cap, 1, PRE_POOL_MAX);
+
+    for (int i = 0; i < PRE_POOL_MAX; i++) {
+        struct pre_slot *s = &rr->pre_pool[i];
+        if (!s->tex)
+            continue;
+        if (i >= cap || s->tex->params.w != w || s->tex->params.h != h ||
+            s->tex->params.format != fmt)
+        {
+            pre_orphan(rr, s->tex);
+            pl_tex_destroy(rr->gpu, &s->tex);
+            s->owner = 0;
+        }
+    }
+
+    // Prefer re-using this frame's own slot, then a free one, then the least
+    // recently used composite.
+    struct pre_slot *slot = pre_find(rr, sig);
+    for (int i = 0; i < cap && !slot; i++) {
+        if (!rr->pre_pool[i].tex || !rr->pre_pool[i].owner)
+            slot = &rr->pre_pool[i];
+    }
+    if (!slot) {
+        slot = &rr->pre_pool[0];
+        for (int i = 1; i < cap; i++) {
+            if (rr->pre_pool[i].used < slot->used)
+                slot = &rr->pre_pool[i];
+        }
+    }
+
+    // Whoever held this slot loses its composite, including `sig` itself on a
+    // re-render; the caller re-publishes the state after the dispatch.
+    pre_orphan(rr, slot->tex);
+    slot->owner = 0;
+
+    if (!pl_tex_recreate(rr->gpu, &slot->tex, pl_tex_params(
+            .w = w,
+            .h = h,
+            .format = fmt,
+            .sampleable = true,
+            .renderable = true,
+            .storable = fmt->caps & PL_FMT_CAP_STORABLE,
+        )))
+        return NULL;
+
+    slot->owner = sig;
+    slot->used = ++rr->pre_seq;
+    return slot;
+}
+
+// Forget `sig`'s composite without freeing the texture, for when the cached
+// frame that owned it goes away.
+static void pre_invalidate(pl_renderer rr, uint64_t sig)
+{
+    struct pre_slot *s = pre_find(rr, sig);
+    if (s)
+        s->owner = 0;
+}
+
+static void pre_release_all(pl_renderer rr)
+{
+    for (int i = 0; i < PRE_POOL_MAX; i++)
+        rr->pre_pool[i].owner = 0;
+}
 
 pl_renderer pl_renderer_create(pl_log log, pl_gpu gpu)
 {
@@ -197,7 +318,8 @@ static void renderer_uninit(pl_renderer rr)
     for (int i = 0; i < rr->frame_fbos.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frame_fbos.elem[i]);
     rr->frames.num = rr->frame_fbos.num = 0;
-    pl_tex_destroy(rr->gpu, &rr->pre_tex);
+    for (int i = 0; i < PRE_POOL_MAX; i++)
+        pl_tex_destroy(rr->gpu, &rr->pre_pool[i].tex);
     pl_tex_destroy(rr->gpu, &rr->prepare_fbo);
 
     // Free all shader resource objects
@@ -269,9 +391,9 @@ void pl_renderer_flush_frames(pl_renderer rr)
     for (int i = 0; i < rr->frames.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frames.elem[i].tex);
     rr->frames.num = 0;
-    // The cache entries that owned the pre-stage composite and the recorded
+    // The cache entries that owned the pre-stage composites and the recorded
     // peak histogram are gone; do not let a later frame inherit them.
-    rr->pre_owner = 0;
+    pre_release_all(rr);
     rr->peak_sig = 0;
 }
 
@@ -4268,14 +4390,14 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
     bool ok = false;
     pass_begin_frame(&inter_pass);
 
-    // The pre-stage texture is a single shared resource, so a cached frame's
-    // PRE result is only still present while it owns it. Anything else (a
-    // second PRE in the same flip, a texture recreated for new geometry) must
-    // fall back to the full pipeline rather than tone map a stale - or freed -
-    // composite.
+    // A cached frame's PRE result is only still present while a pool slot owns
+    // it. Anything else (its slot reused for another frame, a texture
+    // recreated for new geometry) must fall back to the full pipeline rather
+    // than tone map a stale - or freed - composite.
+    const struct pre_slot *pre_slot = pre_find(rr, f->signature);
     if (phase == PL_PREPARE_POST &&
-        (!f->pre_ready || !f->pre_tex || f->pre_tex != rr->pre_tex ||
-         rr->pre_owner != f->signature))
+        (!f->pre_ready || !f->pre_tex || !pre_slot ||
+         pre_slot->tex != f->pre_tex))
     {
         f->pre_ready = false;
         f->pre_tex = NULL;
@@ -4313,31 +4435,13 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
             // state for the POST phase. The peak histogram is recorded in the
             // POST phase instead, where its dispatch is submitted first and
             // consumed asynchronously (see pass_scale_main/pass_peak_flush).
-            pl_tex pre = rr->pre_tex;
-            if (!pre || pre->params.w != inter_pass.img.w ||
-                pre->params.h != inter_pass.img.h ||
-                pre->params.format != inter_pass.fbofmt[inter_pass.img.comps])
-            {
-                // Any cached frame still referencing the old texture loses its
-                // pre-stage along with it.
-                for (int i = 0; i < rr->frames.num; i++) {
-                    rr->frames.elem[i].pre_ready = false;
-                    rr->frames.elem[i].pre_tex = NULL;
-                }
-                rr->pre_owner = 0;
-                pl_tex_destroy(rr->gpu, &rr->pre_tex);
-                pre = rr->pre_tex = pl_tex_create(rr->gpu, pl_tex_params(
-                    .w = inter_pass.img.w,
-                    .h = inter_pass.img.h,
-                    .format = inter_pass.fbofmt[inter_pass.img.comps],
-                    .sampleable = true,
-                    .renderable = true,
-                    .storable = inter_pass.fbofmt[inter_pass.img.comps]->caps &
-                                PL_FMT_CAP_STORABLE,
-                ));
-            }
-            if (!pre)
+            struct pre_slot *slot =
+                pre_acquire(rr, f->signature, pre_pool_cap(pass->params),
+                            inter_pass.img.w, inter_pass.img.h,
+                            inter_pass.fbofmt[inter_pass.img.comps]);
+            if (!slot)
                 goto error;
+            pl_tex pre = slot->tex;
 
             inter_pass.img.fmt = NULL;
             ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
@@ -4349,7 +4453,6 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
 
             inter_pass.img.sh = NULL;
             inter_pass.img.tex = pre;
-            rr->pre_owner = f->signature;
             f->pre_tex = pre;
             f->pre_w = inter_pass.img.w;
             f->pre_h = inter_pass.img.h;
@@ -4660,8 +4763,7 @@ retry:
         if (f->evict && !f->keep) {
             PL_TRACE(rr, "Evicting frame with signature %llx from cache",
                      (unsigned long long) f->signature);
-            if (rr->pre_owner == f->signature)
-                rr->pre_owner = 0;
+            pre_invalidate(rr, f->signature);
             PL_ARRAY_APPEND(rr, rr->frame_fbos, f->tex);
             PL_ARRAY_REMOVE_AT(rr->frames, i);
             continue;
@@ -4926,8 +5028,8 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
             // parameters and source geometry - and if this frame still owns
             // the shared pre-stage texture.
             const struct pl_plane *refp = &img->planes[frame_ref(img)];
-            if (f->pre_ready && f->pre_tex && f->pre_tex == rr->pre_tex &&
-                rr->pre_owner == sig &&
+            const struct pre_slot *slot = pre_find(rr, sig);
+            if (f->pre_ready && f->pre_tex && slot && slot->tex == f->pre_tex &&
                 f->params_hash == par_info.hash &&
                 f->pre_w == refp->texture->params.w &&
                 f->pre_h == refp->texture->params.h)
