@@ -141,6 +141,7 @@ struct pl_renderer_t {
     pl_tex synth_tex; // its pre-stage composite
     uint64_t synth_key;
     uint64_t synth_group; // vsync group it was rendered for, 0 if uncapped
+    uint64_t synth_config; // pl_frame_synth.signature used to render it
     struct pl_color_space synth_target_color;
 
     // Signature of the frame whose HDR peak histogram was recorded by the
@@ -426,6 +427,7 @@ void pl_renderer_flush_frames(pl_renderer rr)
     rr->peak_sig = 0;
     rr->synth_key = 0;
     rr->synth_group = 0;
+    rr->synth_config = 0;
     rr->synth.pre_ready = false;
 }
 
@@ -4563,6 +4565,19 @@ enum mix_synth_result {
     MIX_SYNTH_FAILED,      // fall back to the ordinary mixing path
 };
 
+static void synth_notify(const struct pl_frame_synth *synth,
+                         enum pl_synth_status status, float source_ratio,
+                         unsigned repeat)
+{
+    if (synth->info) {
+        synth->info(synth->priv, &(struct pl_synth_info) {
+            .status = status,
+            .source_ratio = source_ratio,
+            .repeat = repeat,
+        });
+    }
+}
+
 // Frame synthesis path for `pl_render_image_mix`: interpolate between the two
 // source frames bracketing this vsync and render the result through the
 // ordinary POST pipeline, so a synthesized frame is scaled, tone mapped and
@@ -4579,6 +4594,19 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
 {
     const struct pl_frame_synth *synth = pass->params->frame_synth;
 
+    // `vsync_duration` is the vsync period in source-frame units, so its
+    // reciprocal is the highest ratio this display grid can offer. Compute
+    // the cadence before locating endpoints so every outcome notification,
+    // including startup/EOF passthrough, describes the same display grid.
+    uint64_t group = 0;
+    float source_ratio = images->vsync_duration > 0
+                       ? 1.0f / images->vsync_duration : 1.0f;
+    unsigned repeat = 1;
+    if (synth->max_ratio > 0 && source_ratio > synth->max_ratio) {
+        repeat = (unsigned) ceilf(source_ratio / synth->max_ratio);
+        group = repeat > 1 ? synth->vsync_index / repeat : 0;
+    }
+
     // Locate the pair bracketing the vsync, which sits at timestamp 0.0.
     int pi = -1;
     for (int i = 0; i < images->num_frames; i++) {
@@ -4587,13 +4615,17 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
     }
     if (pi < 0 || pi + 1 >= images->num_frames) {
         // No future frame yet (startup, EOF, or a queue underrun).
+        synth_notify(synth, PL_SYNTH_STATUS_PASSTHROUGH,
+                     source_ratio, repeat);
         return MIX_SYNTH_PASSTHROUGH;
     }
     const int ni = pi + 1;
 
     const float t0 = images->timestamps[pi], t1 = images->timestamps[ni];
-    if (!(t1 > t0))
+    if (!(t1 > t0)) {
+        synth_notify(synth, PL_SYNTH_STATUS_FALLBACK, source_ratio, repeat);
         return MIX_SYNTH_FAILED;
+    }
     const float phase = -t0 / (t1 - t0);
 
     // Cap the synthesis ratio by presenting one image for every `k` vsyncs.
@@ -4602,20 +4634,10 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
     // reuse its image, which is what makes the cap a cost saving rather than
     // just a smoothness reduction.
     //
-    // `vsync_duration` is the vsync period in source-frame units, so its
-    // reciprocal is the highest ratio this display grid can offer.
-    uint64_t group = 0;
-    if (synth->max_ratio > 0 && images->vsync_duration > 0) {
-        const float ratio = 1.0f / images->vsync_duration;
-        if (ratio > synth->max_ratio) {
-            const unsigned k = (unsigned) ceilf(ratio / synth->max_ratio);
-            group = k > 1 ? synth->vsync_index / k : 0;
-        }
-    }
-
     // Hold the group's image without touching the pipeline: not paying for the
     // repeated vsyncs is the entire point of capping the ratio.
-    if (group && rr->synth_group == group && rr->synth_key && rr->synth.tex &&
+    if (group && rr->synth_group == group && rr->synth_key &&
+        rr->synth_config == synth->signature && rr->synth.tex &&
         rr->synth.tex->params.w == out_w && rr->synth.tex->params.h == out_h &&
         pl_color_space_equal(&rr->synth_target_color, &ptarget->color))
     {
@@ -4624,24 +4646,32 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
                 rr->frames.elem[i].signature == images->signatures[ni])
                 rr->frames.elem[i].evict = false;
         }
+        synth_notify(synth, PL_SYNTH_STATUS_REPEATED, source_ratio, repeat);
         return MIX_SYNTH_DONE;
     }
 
     // Vsyncs landing on a source frame are presented as that frame: no
     // synthesis artifacts where none are needed, and no GPU time spent.
     const float thresh = PL_CLAMP(synth->threshold, 0.0f, 0.5f);
-    if (phase <= thresh || phase >= 1.0f - thresh)
+    if (phase <= thresh || phase >= 1.0f - thresh) {
+        synth_notify(synth, PL_SYNTH_STATUS_PASSTHROUGH,
+                     source_ratio, repeat);
         return MIX_SYNTH_PASSTHROUGH;
+    }
 
     const struct pl_frame *img[2] = { images->frames[pi], images->frames[ni] };
     const uint64_t sig[2] = { images->signatures[pi], images->signatures[ni] };
 
     // Combining images with different rotations is as infeasible here as it is
     // for the ordinary mixing path.
-    if (pl_rotation_normalize(img[0]->rotation - img[1]->rotation))
+    if (pl_rotation_normalize(img[0]->rotation - img[1]->rotation)) {
+        synth_notify(synth, PL_SYNTH_STATUS_FALLBACK, source_ratio, repeat);
         return MIX_SYNTH_FAILED;
-    if (!pl_rect2d_eq(img[0]->crop, img[1]->crop))
+    }
+    if (!pl_rect2d_eq(img[0]->crop, img[1]->crop)) {
+        synth_notify(synth, PL_SYNTH_STATUS_FALLBACK, source_ratio, repeat);
         return MIX_SYNTH_FAILED;
+    }
 
     // Resolve both endpoints to cache entries. Growing the array can move it,
     // so hold indices rather than pointers until every insertion is done.
@@ -4678,31 +4708,42 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
         bool ok = render_frame_cached(PL_PREPARE_PRE, pass, img[k], ptarget, f,
                                       params_hash, out_w, out_h);
         rr->pre_pin = 0;
-        if (!ok || !f->pre_ready)
+        if (!ok || !f->pre_ready) {
+            synth_notify(synth, PL_SYNTH_STATUS_FALLBACK,
+                         source_ratio, repeat);
             return MIX_SYNTH_FAILED;
+        }
     }
 
     const struct cached_frame *f0 = &rr->frames.elem[fi[0]];
     const struct cached_frame *f1 = &rr->frames.elem[fi[1]];
     if (f0->pre_w != f1->pre_w || f0->pre_h != f1->pre_h ||
         f0->pre_comps != f1->pre_comps ||
-        f0->pre_tex->params.format != f1->pre_tex->params.format)
+        f0->pre_tex->params.format != f1->pre_tex->params.format ||
+        !pl_color_repr_equal(&f0->pre_repr, &f1->pre_repr) ||
+        !pl_color_space_equal(&f0->pre_color, &f1->pre_color)) {
+        synth_notify(synth, PL_SYNTH_STATUS_FALLBACK, source_ratio, repeat);
         return MIX_SYNTH_FAILED;
+    }
 
     // A plain redraw (OSD change, resize retry) asks for the same synthesized
     // frame again; re-running the network for it would be pure waste.
+    uint64_t config = synth->signature;
     uint64_t key = 0;
     pl_hash_merge(&key, sig[0]);
     pl_hash_merge(&key, sig[1]);
     pl_hash_merge(&key, (uint64_t) (int64_t) (phase * 65536.0f));
     pl_hash_merge(&key, params_hash);
+    pl_hash_merge(&key, config);
     pl_hash_merge(&key, ((uint64_t) (uint32_t) out_w << 32) | (uint32_t) out_h);
-    if (key && rr->synth_key == key && rr->synth.tex &&
+    if (key && rr->synth_key == key &&
+        rr->synth_config == synth->signature && rr->synth.tex &&
         rr->synth.tex->params.w == out_w &&
         rr->synth.tex->params.h == out_h &&
         pl_color_space_equal(&rr->synth_target_color, &ptarget->color))
     {
         PL_TRACE(rr, "Reusing synthesized frame at phase %f", phase);
+        synth_notify(synth, PL_SYNTH_STATUS_REPEATED, source_ratio, repeat);
         return MIX_SYNTH_DONE;
     }
     rr->synth_key = 0;
@@ -4718,8 +4759,10 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
             .sampleable = true,
             .renderable = true,
             .storable = prefmt->caps & PL_FMT_CAP_STORABLE,
-        )))
+        ))) {
+        synth_notify(synth, PL_SYNTH_STATUS_FALLBACK, source_ratio, repeat);
         return MIX_SYNTH_FAILED;
+    }
 
     struct pl_synth_params sparams = {
         .prev = {
@@ -4740,11 +4783,29 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
         },
         .phase = phase,
         .out = rr->synth_tex,
+        .source_ratio = source_ratio,
+        .repeat = repeat,
     };
 
     if (!synth->synth(synth->priv, &sparams)) {
         PL_TRACE(rr, "Frame synthesis declined at phase %f", phase);
+        synth_notify(synth, PL_SYNTH_STATUS_FALLBACK, source_ratio, repeat);
         return MIX_SYNTH_PASSTHROUGH;
+    }
+
+    // The callback may advance its configuration (for example, a budget
+    // governor choosing a new quality tier at this source boundary). Key the
+    // image by the configuration that actually produced it, not the one that
+    // was current immediately before the callback.
+    if (config != synth->signature) {
+        key = 0;
+        pl_hash_merge(&key, sig[0]);
+        pl_hash_merge(&key, sig[1]);
+        pl_hash_merge(&key, (uint64_t) (int64_t) (phase * 65536.0f));
+        pl_hash_merge(&key, params_hash);
+        pl_hash_merge(&key, synth->signature);
+        pl_hash_merge(&key, ((uint64_t) (uint32_t) out_w << 32) |
+                            (uint32_t) out_h);
     }
 
     // Hand the synthesized composite to the POST phase as if the PRE phase had
@@ -4768,20 +4829,26 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
             .renderable = true,
             .blit_dst = pass->fbofmt[4]->caps & PL_FMT_CAP_BLITTABLE,
             .storable = pass->fbofmt[4]->caps & PL_FMT_CAP_STORABLE,
-        )))
+        ))) {
+        synth_notify(synth, PL_SYNTH_STATUS_FALLBACK, source_ratio, repeat);
         return MIX_SYNTH_FAILED;
+    }
 
     // Resuming from `pre_external` never touches the pool, so both endpoints
     // survive for the next vsync, which interpolates between the same pair.
     if (!render_frame_cached(PL_PREPARE_POST, pass, img[0], ptarget,
-                             &rr->synth, params_hash, out_w, out_h))
+                             &rr->synth, params_hash, out_w, out_h)) {
+        synth_notify(synth, PL_SYNTH_STATUS_FALLBACK, source_ratio, repeat);
         return MIX_SYNTH_FAILED;
+    }
 
     rr->synth_key = key;
     rr->synth_group = group;
+    rr->synth_config = synth->signature;
     rr->synth_target_color = ptarget->color;
     PL_TRACE(rr, "Synthesized frame between 0x%llx and 0x%llx at phase %f",
              (unsigned long long) sig[0], (unsigned long long) sig[1], phase);
+    synth_notify(synth, PL_SYNTH_STATUS_SYNTHESIZED, source_ratio, repeat);
     return MIX_SYNTH_DONE;
 }
 

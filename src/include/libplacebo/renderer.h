@@ -126,16 +126,17 @@ struct pl_render_info {
 };
 
 // One endpoint of a frame synthesis call: the pre-stage composite of a source
-// frame, i.e. the result of plane merging, debanding and chroma scaling, at
-// source resolution and still in the source's own representation and transfer
-// function. Scaling, color decoding and tone mapping have not run yet.
+// frame, i.e. the result of plane merging, debanding, chroma scaling and color
+// representation decoding, at source resolution. It is normalized RGB in the
+// source transfer function; scaling, transfer linearization and tone mapping
+// have not run yet.
 struct pl_synth_frame {
     // Owned by the renderer. The callback may sample it but must not write to
     // it, free it, or retain it past the call.
     pl_tex tex;
 
-    // Geometry and colorimetry `tex` was rendered with. `repr` is typically
-    // still YUV; a callback working in RGB must decode it itself.
+    // Geometry and colorimetry `tex` was rendered with. `repr` is normalized
+    // full-range RGB, with alpha premultiplied when present.
     pl_rect2df rect;
     struct pl_color_space color;
     struct pl_color_repr repr;
@@ -158,6 +159,25 @@ struct pl_synth_params {
     // Destination, allocated by the renderer with the same dimensions and
     // format as the inputs. The callback must write every pixel.
     pl_tex out;
+
+    // Display/source frame-rate ratio, and the number of whole display vsyncs
+    // for which this unique synthesized image will be held. `repeat` is always
+    // at least 1 and already includes the synthesizer's `max_ratio` cap.
+    float source_ratio;
+    unsigned repeat;
+};
+
+enum pl_synth_status {
+    PL_SYNTH_STATUS_SYNTHESIZED,  // callback produced a new image
+    PL_SYNTH_STATUS_REPEATED,     // cached synthesized image was held/reused
+    PL_SYNTH_STATUS_PASSTHROUGH,  // a real frame was selected intentionally
+    PL_SYNTH_STATUS_FALLBACK,     // synthesis failed or was declined
+};
+
+struct pl_synth_info {
+    enum pl_synth_status status;
+    float source_ratio;
+    unsigned repeat;
 };
 
 // Frame synthesis: generates a new intermediate frame between two source
@@ -174,6 +194,15 @@ struct pl_frame_synth {
     // for this vsync, which is always safe.
     bool (*synth)(void *priv, const struct pl_synth_params *params);
     void *priv;
+
+    // Optional per-vsync outcome notification. Unlike `synth`, this is called
+    // for cached repeats and real-frame paths too, so callers can account for
+    // the complete presentation cadence without forcing synthesis to run.
+    void (*info)(void *priv, const struct pl_synth_info *info);
+
+    // Caller-controlled configuration signature. Changing this invalidates
+    // cached synthesized images without disturbing ordinary frame caches.
+    uint64_t signature;
 
     // Vsyncs landing within this distance of a source frame (in units of
     // `phase`) present that frame directly instead of synthesizing. 0.0
