@@ -115,6 +115,13 @@ void pl_d3d12_setup_formats(struct pl_gpu_t *gpu)
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     PL_ARRAY(pl_fmt) formats = {0};
 
+    // Filter out formats that are not supported by this device, and query
+    // their capabilities.
+    //
+    // Format capabilities are queried once at init time and cached in the
+    // format structure. This avoids repeated CheckFeatureSupport calls during
+    // rendering, which would be expensive and unnecessary since device
+    // capabilities don't change during runtime.
     for (int i = 0; pl_d3d12_formats[i].dxgi; i++) {
         const struct d3d12_format *d3d = &pl_d3d12_formats[i];
         D3D12_FEATURE_DATA_FORMAT_SUPPORT support = { .Format = d3d->dxgi };

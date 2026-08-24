@@ -337,5 +337,7 @@ bool pl_d3d12_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
     WaitForSingleObject(p->fence_event, ms);
     // `p->fence_event` is shared, so the wait may have consumed a signal from
     // an abandoned registration. The fence value decides.
+    // Note: This is safe because we re-check the fence value after the wait,
+    // which correctly handles spurious wakeups from other fence operations.
     return ID3D12Fence_GetCompletedValue(p->fence) < buf_p->last_use;
 }

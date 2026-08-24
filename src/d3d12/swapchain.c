@@ -19,6 +19,11 @@ struct d3d12_swapchain {
     // destroying it defers four COM releases. The set of backbuffers only
     // changes on ResizeBuffers, so keep the wrappers alive across frames
     // instead of rebuilding them for every present.
+    //
+    // This is a significant optimization because:
+    // 1. Descriptor heap creation is expensive
+    // 2. Backbuffer indices cycle through a small set (typically 2-3)
+    // 3. Reusing wrappers avoids churn and improves cache locality
     pl_tex backbuffers[DXGI_MAX_SWAP_CHAIN_BUFFERS];
     DXGI_FORMAT format;
     DXGI_COLOR_SPACE_TYPE color_space;

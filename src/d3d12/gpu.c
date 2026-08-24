@@ -5,6 +5,14 @@
 
 #include "gpu.h"
 
+// Timer implementation using D3D12 query heaps for GPU timing.
+// This provides accurate GPU execution times without CPU stalls.
+//
+// Design notes:
+// - Uses a ring buffer of timer slots to track in-flight queries
+// - Each slot stores the fence value for completion tracking
+// - The timer is non-blocking: queries are submitted and read back later
+// - This avoids GPU stalls while providing accurate timing data
 #define D3D12_TIMER_SLOTS 16
 
 struct d3d12_timer_slot {
@@ -33,6 +41,15 @@ static uint64_t completed_fence(struct pl_gpu_d3d12 *p)
     return value;
 }
 
+// Poll for completed fence operations and execute callbacks.
+// This should be called periodically to:
+// 1. Release deferred COM objects (prevents memory leaks)
+// 2. Execute completion callbacks (allows async operations to finish)
+// 3. Recycle upload buffers (see pl_d3d12_stream_upload)
+//
+// The poll is non-blocking and only processes completed work.
+// It's safe to call from any thread, but typically called from the
+// render thread to avoid cross-thread synchronization overhead.
 void pl_d3d12_poll(pl_gpu gpu)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
@@ -59,6 +76,17 @@ void pl_d3d12_poll(pl_gpu gpu)
     }
 }
 
+// Wait for a specific fence value to complete.
+// This is a blocking wait that:
+// 1. Checks if the fence is already completed (fast path)
+// 2. If not, sets up an event and waits for completion
+// 3. Uses a 1-second timeout loop to detect device removal
+// 4. Drains completion callbacks and deferred releases
+//
+// The wait loops with 1-second timeouts to:
+// - Detect device removal (DXGI_ERROR_DEVICE_REMOVED)
+// - Handle spurious event signals from shared fence_event
+// - Allow periodic device health checks
 void pl_d3d12_wait_fence(pl_gpu gpu, uint64_t value)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
@@ -415,6 +443,12 @@ bool pl_d3d12_stream_upload(pl_gpu gpu, const void *data, size_t size,
     // into it. Without this, `used` only ever grows and a long-running session
     // discards and reallocates the whole page every time it fills up, even
     // though the data in it was retired long ago.
+    //
+    // The condition `p->current_cmd < 0` ensures we only recycle when no
+    // command list is active. This prevents corruption if the caller is in
+    // the middle of recording commands that reference this upload buffer.
+    // While conservative, this is safe and avoids complex tracking of which
+    // commands reference which upload pages.
     if (s->resource && s->used && s->fence_value &&
         s->fence_value <= completed_fence(p) && p->current_cmd < 0)
     {

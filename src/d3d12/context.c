@@ -12,6 +12,13 @@ typedef HRESULT (WINAPI *PFN_CREATE_DXGI_FACTORY2)(UINT, REFIID, void **);
 
 const struct pl_d3d12_params pl_d3d12_default_params = { PL_D3D12_DEFAULTS };
 
+// Lazy-loading of D3D12 and DXGI functions.
+// This allows libplacebo to be compiled without D3D12 support and
+// gracefully fail at runtime if the D3D12 runtime is not available.
+//
+// The INIT_ONCE mechanism ensures thread-safe one-time initialization.
+// Function pointers are resolved at load time, not at device creation,
+// which allows early detection of missing D3D12 support.
 static INIT_ONCE d3d12_once = INIT_ONCE_STATIC_INIT;
 static PFN_D3D12_CREATE_DEVICE pD3D12CreateDevice;
 static PFN_D3D12_GET_DEBUG_INTERFACE pD3D12GetDebugInterface;
@@ -44,6 +51,19 @@ static bool luid_equal(LUID a, LUID b)
     return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
 }
 
+// Find a suitable D3D12 adapter.
+// This function selects an adapter based on the following criteria:
+// 1. If a specific adapter is provided, use it (with AddRef)
+// 2. If force_software is set, use WARP (software renderer)
+// 3. Otherwise, enumerate adapters and select the first one that:
+//    - Matches the requested LUID (if any)
+//    - Is not software (unless allow_software is set)
+//    - Supports the minimum feature level
+//
+// The function prefers high-performance adapters when using DXGI 1.6
+// (factory6), which typically selects the discrete GPU on hybrid systems.
+//
+// Returns NULL if no suitable adapter is found.
 static IDXGIAdapter1 *find_adapter(struct d3d12_ctx *ctx,
                                    const struct pl_d3d12_params *params,
                                    IDXGIFactory6 *factory6,
