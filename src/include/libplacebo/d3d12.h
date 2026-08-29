@@ -47,6 +47,7 @@ struct pl_d3d12_params {
     // Device/backend behavior.
     bool debug;
     bool no_compute;
+    bool use_dxil;                       // experimental: SM 6.0/DXIL shader path
     D3D_FEATURE_LEVEL min_feature_level; // defaults to 11_0
     int max_frame_latency;
 };
@@ -103,6 +104,61 @@ struct pl_d3d12_swapchain_params {
 
 PL_API pl_swapchain pl_d3d12_create_swapchain(
     pl_d3d12 d3d12, const struct pl_d3d12_swapchain_params *params);
+
+// Switch the presentation interval at runtime, without recreating the
+// swapchain. This is what makes variable-refresh-rate presentation
+// switchable per frame: a swapchain created with ALLOW_TEARING can present
+// synchronized (interval >= 1) or tearing/variable (interval 0, which applies
+// DXGI_PRESENT_ALLOW_TEARING) at any time. Must be called from the same thread
+// as the other swapchain functions (mpv: the VO thread). Values outside
+// 0..4 are clamped.
+PL_API void pl_d3d12_swapchain_set_sync_interval(pl_swapchain sw,
+                                                 int sync_interval);
+
+// --- Caller-recorded compute ----------------------------------------------
+//
+// Record caller-owned D3D12 work (e.g. DirectML dispatches) into the open
+// command list of the pl_d3d12 DIRECT queue, with libplacebo-owned buffers
+// transitioned into the requested states and a shader-visible descriptor
+// heap bound. The work stays strictly ordered with libplacebo's own submits
+// on the same queue (no extra synchronization), which keeps the
+// single-DIRECT-queue contract intact.
+
+struct pl_d3d12_buf_access {
+    pl_buf buf;                      // libplacebo-owned buffer
+    D3D12_RESOURCE_STATES state;     // state the buffer must be in for the
+                                     // duration of the callback
+};
+
+struct pl_d3d12_record_params {
+    // Buffers to transition before the callback runs. The resources are
+    // handed to the callback in this order. Transitions are recorded on the
+    // open command list and the state tracker keeps the new states, so
+    // libplacebo transitions them back lazily on their next use.
+    struct pl_d3d12_buf_access *buffers;
+    int num_buffers;
+
+    // Capacity (in descriptors) of the shader-visible CBV/SRV/UAV heap range
+    // the callback may bind. Must be > 0 when the callback binds a DML
+    // binding table; the heap plus both handles at the range start are
+    // passed to the callback.
+    int descriptor_count;
+
+    // Optional GPU timer bracketing the callback's recorded work.
+    pl_timer timer;
+
+    // Called with the command list open, the descriptor heap set, and the
+    // buffers transitioned. Returns false to fail the whole submission.
+    bool (*callback)(void *priv, ID3D12GraphicsCommandList *cmd,
+                     ID3D12Resource *const *resources,
+                     ID3D12DescriptorHeap *heap,
+                     D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                     D3D12_GPU_DESCRIPTOR_HANDLE gpu);
+    void *priv;
+};
+
+PL_API bool pl_d3d12_record_bufs(pl_gpu gpu,
+                                 const struct pl_d3d12_record_params *params);
 
 // Returns an AddRef'd swapchain. The caller must Release it.
 PL_API IDXGISwapChain3 *pl_d3d12_swapchain_unwrap(pl_swapchain sw);

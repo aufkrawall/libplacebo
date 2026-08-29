@@ -50,6 +50,65 @@ void pl_d3d12_transition_buf(pl_gpu gpu, pl_buf buf,
     buf_p->last_use = pl_d3d12_pending_fence(gpu);
 }
 
+bool pl_d3d12_record_bufs(pl_gpu gpu,
+                          const struct pl_d3d12_record_params *params)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    struct d3d12_ctx *ctx = p->ctx;
+    if (!params || !params->callback || params->num_buffers < 0 ||
+        (params->num_buffers && !params->buffers))
+        return false;
+
+    // Transition the buffers on the currently open command list so the
+    // barriers precede whatever the callback records.
+    for (int i = 0; i < params->num_buffers; i++)
+        pl_d3d12_transition_buf(gpu, params->buffers[i].buf,
+                                params->buffers[i].state);
+
+    struct d3d12_desc_range range = {0};
+    if (params->descriptor_count > 0 &&
+        !pl_d3d12_desc_acquire(gpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                               params->descriptor_count, &range))
+        return false;
+
+    ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
+    if (!cmd)
+        return false;
+    if (range.heap) {
+        ID3D12DescriptorHeap *heaps[] = { range.heap };
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(cmd, 1, heaps);
+    }
+
+    ID3D12Resource **resources = NULL;
+    if (params->num_buffers) {
+        resources = pl_alloc(p, params->num_buffers * sizeof(*resources));
+        for (int i = 0; i < params->num_buffers; i++) {
+            struct pl_buf_d3d12 *buf_p = PL_PRIV(params->buffers[i].buf);
+            resources[i] = buf_p->resource;
+        }
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = {0};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = {0};
+    if (range.heap) {
+        UINT increment = ID3D12Device_GetDescriptorHandleIncrementSize(
+            p->dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        cpu = pl_d3d12_cpu_heap_start(range.heap);
+        cpu.ptr += (SIZE_T) range.start * increment;
+        gpu_handle = pl_d3d12_gpu_heap_start(range.heap);
+        gpu_handle.ptr += (UINT64) range.start * increment;
+    }
+
+    if (params->timer)
+        pl_d3d12_timer_start(gpu, params->timer);
+    bool ok = params->callback(params->priv, cmd, resources, range.heap,
+                               cpu, gpu_handle);
+    if (params->timer)
+        pl_d3d12_timer_end(gpu, params->timer);
+    pl_free(resources);
+    return ok && !ctx->is_failed;
+}
+
 static bool init_views(pl_gpu gpu, pl_buf buf)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);

@@ -492,6 +492,17 @@ void pl_d3d12_pass_destroy(pl_gpu gpu, pl_pass pass)
 const struct pl_pass_t *pl_d3d12_pass_create(
     pl_gpu gpu, const struct pl_pass_params *params)
 {
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    if (p->use_dxil) {
+        // The DXC-based SM 6.0/DXIL compilation path (process-loadable
+        // dxcompiler.dll plus signature validation) is not implemented in
+        // this tree. Fail loudly instead of silently compiling DXBC, which
+        // would defeat the purpose of the experimental flag.
+        PL_ERR(gpu, "DXIL (SM 6.0) shader compilation is not implemented in "
+               "this tree; create passes with --d3d12-dxil=no (default)");
+        return NULL;
+    }
+
     struct pl_pass_t *pass = pl_zalloc_obj(NULL, pass, struct pl_pass_d3d12);
     pass->params = pl_pass_params_copy(pass, params);
     struct pl_pass_d3d12 *pass_p = PL_PRIV(pass);

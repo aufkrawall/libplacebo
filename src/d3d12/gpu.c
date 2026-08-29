@@ -693,6 +693,7 @@ pl_gpu pl_gpu_create_d3d12(struct d3d12_ctx *ctx,
         .queue = ctx->queue,
         .current_cmd = -1,
         .no_compute = params->no_compute,
+        .use_dxil = params->use_dxil,
         .spirv = pl_spirv_create(ctx->log, (struct pl_spirv_version) {
             .env_version = pl_spirv_version_to_vulkan(spirv_ver),
             .spv_version = spirv_ver,

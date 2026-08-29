@@ -99,6 +99,7 @@ struct pl_gpu_d3d12 {
     struct d3d12_ctx *ctx;
     ID3D12Device *dev;
     ID3D12CommandQueue *queue;
+    bool use_dxil;
 
     pl_spirv spirv;
     HMODULE d3dcompiler_module;

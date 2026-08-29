@@ -29,6 +29,7 @@ struct d3d12_swapchain {
     DXGI_COLOR_SPACE_TYPE color_space;
     struct pl_color_space output_csp;
     bool tearing;
+    bool tearing_presented;      // first DXGI_PRESENT_ALLOW_TEARING logged
     int latency;
 };
 
@@ -407,6 +408,11 @@ static void sw_swap_buffers(pl_swapchain sw)
     struct d3d12_swapchain *p = PL_PRIV(sw);
     UINT interval = PL_MIN(PL_MAX(p->params.sync_interval, 0), 4);
     UINT flags = interval == 0 && p->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
+    if (flags && !p->tearing_presented) {
+        p->tearing_presented = true;
+        PL_INFO(sw, "presenting with DXGI_PRESENT_ALLOW_TEARING (sync "
+                "interval 0) for the first time");
+    }
     HRESULT hr = IDXGISwapChain3_Present(p->swapchain, interval, flags);
     if (hr == DXGI_STATUS_OCCLUDED)
         return;
@@ -440,9 +446,12 @@ static IDXGISwapChain3 *create_swapchain(struct d3d12_ctx *ctx,
     UINT interval = PL_MIN(PL_MAX(params->sync_interval, 0), 4);
     BOOL tearing = FALSE;
     // DXGI variable-refresh-rate presentation requires a tearing-enabled
-    // swapchain. Do not even advertise that capability for synchronized
-    // presentation: display-resample must run against a fixed VBlank clock.
-    if (interval == 0 && params->allow_tearing &&
+    // swapchain, and the capability must be established at creation time so
+    // the runtime setter can switch per-present between synchronized and
+    // variable presentation. Do not even advertise the capability when the
+    // caller did not ask for it: display-resample must run against a fixed
+    // VBlank clock.
+    if (params->allow_tearing &&
         SUCCEEDED(IDXGIFactory2_QueryInterface(factory,
             &IID_IDXGIFactory5, (void **) &factory5)))
     {
@@ -509,6 +518,24 @@ done:
     return swapchain3;
 }
 
+void pl_d3d12_swapchain_set_sync_interval(pl_swapchain sw, int sync_interval)
+{
+    if (!sw || !pl_d3d12_get(sw->gpu))
+        return;
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    sync_interval = PL_MIN(PL_MAX(sync_interval, 0), 4);
+    if (p->params.sync_interval == sync_interval)
+        return;
+    // Read back by sw_swap_buffers() on every present. A tearing-enabled
+    // swapchain may switch between synchronized and variable-refresh
+    // presentation per frame; a swapchain created without ALLOW_TEARING
+    // always presents synchronized regardless of the interval.
+    PL_DEBUG(sw, "Switching present mode: sync interval %d -> %d%s",
+           p->params.sync_interval, sync_interval,
+           sync_interval == 0 && p->tearing ? " (VRR/tearing)" : "");
+    p->params.sync_interval = sync_interval;
+}
+
 IDXGISwapChain3 *pl_d3d12_swapchain_unwrap(pl_swapchain sw)
 {
     if (!sw || !pl_d3d12_get(sw->gpu))
@@ -563,7 +590,9 @@ pl_swapchain pl_d3d12_create_swapchain(
     }
     int interval = PL_MIN(PL_MAX(params->sync_interval, 0), 4);
     PL_INFO(sw, "D3D12 presentation: sync interval %d, VRR/tearing %s",
-            interval, interval == 0 && p->tearing ? "enabled" : "blocked");
+            interval,
+            p->tearing ? (interval == 0 ? "enabled" : "capable")
+                       : "blocked");
     p->format = initial;
 
     IDXGISwapChain2 *swapchain2 = NULL;
