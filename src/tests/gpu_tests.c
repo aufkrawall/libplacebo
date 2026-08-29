@@ -6,6 +6,7 @@
 #include <libplacebo/utils/upload.h>
 
 #include "dispatch.h"
+#include <string.h>
 
 //#define PRINT_OUTPUT
 
@@ -1166,6 +1167,43 @@ static bool frame_passthrough(pl_gpu gpu, pl_tex *tex,
     return true;
 }
 
+struct prepare_acquire_state {
+    int acquires;
+    int releases;
+    int textureless_acquires;
+    pl_tex source;
+};
+
+static bool prepare_acquire(pl_gpu gpu, struct pl_frame *frame)
+{
+    struct prepare_acquire_state *state = frame->user_data;
+    state->acquires++;
+    if (!frame->planes[0].texture)
+        state->textureless_acquires++;
+    frame->planes[0].texture = state->source;
+    return true;
+}
+
+static void prepare_release(pl_gpu gpu, struct pl_frame *frame)
+{
+    struct prepare_acquire_state *state = frame->user_data;
+    state->releases++;
+    frame->planes[0].texture = NULL;
+}
+
+struct frame_cache_log_state {
+    int allocations;
+};
+
+static void frame_cache_log(void *priv, enum pl_log_level level,
+                            const char *msg)
+{
+    struct frame_cache_log_state *state = priv;
+    if (level == PL_LOG_DEBUG && strstr(msg, "(Re)creating") &&
+        strstr(msg, "renderer frame cache"))
+        state->allocations++;
+}
+
 static enum pl_queue_status get_frame_ptr(struct pl_source_frame *out_frame,
                                           const struct pl_queue_params *qparams)
 {
@@ -1243,6 +1281,114 @@ static void pl_render_tests(pl_gpu gpu)
 
     REQUIRE(pl_render_image(rr, &image, &target, NULL));
     REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+
+    // A valid PRE result must be consumed by POST without reacquiring the
+    // source. This is important for zero-copy hwdec frames, whose acquire
+    // callback can enqueue a decoder-fence wait on the render queue.
+    printf("- testing prepared POST source lifetime\n");
+    struct prepare_acquire_state prepare_state = {0};
+    struct pl_frame prepare_image = image;
+    prepare_state.source = prepare_image.planes[0].texture;
+    prepare_image.planes[0].texture = NULL;
+    prepare_image.crop = (pl_rect2df) { .x1 = width, .y1 = height };
+    prepare_image.user_data = &prepare_state;
+    prepare_image.acquire = prepare_acquire;
+    prepare_image.release = prepare_release;
+    const struct pl_frame *prepare_frames[] = { &prepare_image };
+    const uint64_t prepare_signatures[] = { 0xA001 };
+    const float prepare_timestamps[] = { 0.0f };
+    struct pl_frame_mix prepare_mix = {
+        .num_frames = 1,
+        .frames = prepare_frames,
+        .signatures = prepare_signatures,
+        .timestamps = prepare_timestamps,
+        .vsync_duration = 1.0f / 60.0f,
+    };
+    struct pl_render_params prepare_params = pl_render_default_params;
+    REQUIRE(pl_render_image_prepare(rr, &prepare_mix, &target,
+                                    &prepare_params, PL_PREPARE_PRE));
+    REQUIRE(prepare_state.acquires == 1);
+    REQUIRE(prepare_state.releases == 1);
+    REQUIRE(prepare_state.textureless_acquires == 1);
+    REQUIRE(pl_render_image_prepare(rr, &prepare_mix, &target,
+                                    &prepare_params, PL_PREPARE_POST));
+    REQUIRE(prepare_state.acquires == 1);
+    REQUIRE(prepare_state.releases == 1);
+    REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+
+    // An empty crop cannot be defaulted without looking at the source texture,
+    // which is intentionally unavailable to POST. It must therefore take the
+    // FULL fallback and reacquire the source rather than dereferencing NULL.
+    prepare_image.crop = (pl_rect2df) {0};
+    REQUIRE(pl_render_image_prepare(rr, &prepare_mix, &target,
+                                    &prepare_params, PL_PREPARE_POST));
+    REQUIRE(prepare_state.acquires == 2);
+    REQUIRE(prepare_state.releases == 2);
+    REQUIRE(prepare_state.textureless_acquires == 2);
+    REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+
+    // Exercise compatible candidate selection in the frame-cache pool. The
+    // fourth target repeats the first size after two other sizes have been
+    // evicted. A blind pop would take the newest incompatible texture and
+    // recreate it; the pool must select the older compatible allocation.
+    printf("- testing frame-cache texture reuse\n");
+    pl_renderer cache_rr = pl_renderer_create(gpu->log, gpu);
+    pl_tex cache_targets[3] = {0};
+    const int cache_widths[] = {640, 641, 642};
+    const int cache_heights[] = {360, 361, 362};
+    // Use the format responsible for the reported regression explicitly: the
+    // frame-cache target is a full-size RGBA16F allocation, not a tiny test
+    // format that could hide an otherwise identical recreate.
+    pl_fmt cache_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 16,
+                                   PL_FMT_CAP_RENDERABLE |
+                                   PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
+    if (!cache_fmt) {
+        printf("- no suitable RGBA16F target, skipping frame-cache reuse test\n");
+        pl_renderer_destroy(&cache_rr);
+    } else {
+        for (int i = 0; i < PL_ARRAY_SIZE(cache_targets); i++) {
+            cache_targets[i] = pl_tex_create(gpu, pl_tex_params(
+                .w = cache_widths[i],
+                .h = cache_heights[i],
+                .format = cache_fmt,
+                .sampleable = true,
+                .renderable = true,
+                .blit_dst = cache_fmt->caps & PL_FMT_CAP_BLITTABLE,
+                .storable = cache_fmt->caps & PL_FMT_CAP_STORABLE,
+            ));
+            REQUIRE(cache_targets[i]);
+        }
+
+        struct frame_cache_log_state cache_log = {0};
+        struct pl_log_params old_log = pl_log_update(gpu->log, pl_log_params(
+            .log_cb = frame_cache_log,
+            .log_priv = &cache_log,
+            .log_level = PL_LOG_DEBUG,
+        ));
+        const uint64_t cache_signatures[] = {0xB001, 0xB002, 0xB003, 0xB004};
+        for (int i = 0; i < 4; i++) {
+            int target_idx = i < 3 ? i : 0;
+            struct pl_frame cache_target = target;
+            cache_target.planes[0].texture = cache_targets[target_idx];
+            const struct pl_frame *cache_frames[] = { &image };
+            struct pl_frame_mix cache_mix = {
+                .num_frames = 1,
+                .frames = cache_frames,
+                .signatures = &cache_signatures[i],
+                .timestamps = (float[]) {0},
+                .vsync_duration = 1.0f / 60.0f,
+            };
+            REQUIRE(pl_render_image_mix(cache_rr, &cache_mix, &cache_target,
+                                        &prepare_params));
+        }
+        pl_log_update(gpu->log, &old_log);
+        REQUIRE(cache_log.allocations == 3);
+        REQUIRE(pl_renderer_get_errors(cache_rr).errors == PL_RENDER_ERR_NONE);
+        pl_gpu_finish(gpu);
+        pl_renderer_destroy(&cache_rr);
+        for (int i = 0; i < PL_ARRAY_SIZE(cache_targets); i++)
+            pl_tex_destroy(gpu, &cache_targets[i]);
+    }
 
     // TODO: embed a reference texture and ensure it matches
 
