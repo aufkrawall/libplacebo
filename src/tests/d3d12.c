@@ -68,6 +68,14 @@ static void swapchain_test(pl_d3d12 d3d12)
     REQUIRE(sw);
     REQUIRE(pl_swapchain_latency(sw) >= 1);
 
+    IDXGISwapChain3 *dxgi = pl_d3d12_swapchain_unwrap(sw);
+    REQUIRE(dxgi);
+    DXGI_SWAP_CHAIN_DESC1 desc;
+    REQUIRE(SUCCEEDED(IDXGISwapChain3_GetDesc1(dxgi, &desc)));
+    REQUIRE(desc.Width == 64 && desc.Height == 64);
+    REQUIRE(desc.Scaling == DXGI_SCALING_NONE);
+    IDXGISwapChain3_Release(dxgi);
+
     int width = 64, height = 64;
     REQUIRE(pl_swapchain_resize(sw, &width, &height));
     REQUIRE(width == 64 && height == 64);
@@ -84,6 +92,12 @@ static void swapchain_test(pl_d3d12 d3d12)
     height = 48;
     REQUIRE(pl_swapchain_resize(sw, &width, &height));
     REQUIRE(width == 80 && height == 48);
+    dxgi = pl_d3d12_swapchain_unwrap(sw);
+    REQUIRE(dxgi);
+    REQUIRE(SUCCEEDED(IDXGISwapChain3_GetDesc1(dxgi, &desc)));
+    REQUIRE(desc.Width == 80 && desc.Height == 48);
+    REQUIRE(desc.Scaling == DXGI_SCALING_NONE);
+    IDXGISwapChain3_Release(dxgi);
     present_and_check_color_space(sw, &pl_color_space_hdr10,
         DXGI_FORMAT_R10G10B10A2_UNORM,
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, true);

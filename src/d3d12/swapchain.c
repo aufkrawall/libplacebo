@@ -175,17 +175,37 @@ static bool resize_buffers(pl_swapchain sw, int width, int height,
     pl_log_cpu_time(sw->gpu->log, start, pl_clock_now(),
                     "waiting for D3D12 queue idle before swapchain resize");
     start = pl_clock_now();
+    UINT requested_width = PL_MAX(width, 1);
+    UINT requested_height = PL_MAX(height, 1);
     HRESULT hr = IDXGISwapChain3_ResizeBuffers(p->swapchain, desc.BufferCount,
-        PL_MAX(width, 1), PL_MAX(height, 1), format, desc.Flags);
+        requested_width, requested_height, format, desc.Flags);
     if (FAILED(hr)) {
         pl_d3d12_after_error(p->ctx, hr);
         PL_ERR(sw, "D3D12 swapchain resize failed: %s",
                pl_d3d12_hresult_to_str(hr));
         return false;
     }
+    DXGI_SWAP_CHAIN_DESC1 resized;
+    hr = IDXGISwapChain3_GetDesc1(p->swapchain, &resized);
+    if (FAILED(hr)) {
+        pl_d3d12_after_error(p->ctx, hr);
+        PL_ERR(sw, "Reading the resized D3D12 swapchain failed: %s",
+               pl_d3d12_hresult_to_str(hr));
+        return false;
+    }
+    if (resized.Width != requested_width ||
+        resized.Height != requested_height || resized.Format != format)
+    {
+        PL_ERR(sw, "D3D12 swapchain resize returned %ux%u format %s, "
+               "requested %ux%u format %s",
+               resized.Width, resized.Height,
+               pl_d3d12_dxgi_format_name(resized.Format), requested_width,
+               requested_height, pl_d3d12_dxgi_format_name(format));
+        return false;
+    }
     pl_log_cpu_time(sw->gpu->log, start, pl_clock_now(),
                     "resizing D3D12 swapchain buffers");
-    p->format = format;
+    p->format = resized.Format;
     return true;
 }
 
@@ -320,8 +340,10 @@ static bool sw_resize(pl_swapchain sw, int *width, int *height)
     int h = PL_DEF(*height, (int) desc.Height);
     if (!resize_buffers(sw, w, h, p->format))
         return false;
-    *width = w;
-    *height = h;
+    if (FAILED(IDXGISwapChain3_GetDesc1(p->swapchain, &desc)))
+        return false;
+    *width = desc.Width;
+    *height = desc.Height;
     return true;
 }
 
@@ -443,7 +465,6 @@ static IDXGISwapChain3 *create_swapchain(struct d3d12_ctx *ctx,
             &IID_IDXGIFactory2, (void **) &factory)))
         return NULL;
 
-    UINT interval = PL_MIN(PL_MAX(params->sync_interval, 0), 4);
     BOOL tearing = FALSE;
     // DXGI variable-refresh-rate presentation requires a tearing-enabled
     // swapchain, and the capability must be established at creation time so
@@ -478,7 +499,14 @@ static IDXGISwapChain3 *create_swapchain(struct d3d12_ctx *ctx,
         .SampleDesc = { .Count = 1 },
         .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
         .BufferCount = buffers,
-        .Scaling = DXGI_SCALING_STRETCH,
+        // mpv keeps an HWND swapchain pixel-matched to the client area. When
+        // entering fullscreen, however, DWM can present the old window-sized
+        // buffer before the render thread has processed WM_SIZE and called
+        // ResizeBuffers. STRETCH deforms that buffer to the new 16:9 client
+        // area. NONE keeps its pixels (and therefore its aspect ratio) intact
+        // until the correctly sized fullscreen buffer is ready. Composition
+        // and CoreWindow users retain their existing scaling behavior.
+        .Scaling = params->window ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH,
         .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
         .AlphaMode = params->window ? DXGI_ALPHA_MODE_IGNORE
                                     : DXGI_ALPHA_MODE_PREMULTIPLIED,
