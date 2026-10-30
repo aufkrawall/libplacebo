@@ -167,6 +167,7 @@ struct pl_renderer_t {
     // phase would allocate and free a full-size framebuffer several times
     // per present.
     pl_tex prepare_fbo;
+    bool pre_hook_texture_logged;
 
     // Frame cache (for frame mixing / interpolation)
     PL_ARRAY(struct cached_frame) frames;
@@ -4818,6 +4819,13 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
             pre_render_slot = slot;
             pl_tex pre = slot->tex;
 
+            // RGB hooks may leave a texture instead of a shader. Materialize
+            // its sampling shader before dispatch, just like the FULL path.
+            if (inter_pass.img.tex && !rr->pre_hook_texture_logged) {
+                PL_DEBUG(rr, "Preparing RGB hook texture for cached PRE dispatch");
+                rr->pre_hook_texture_logged = true;
+            }
+            img_sh(&inter_pass, &inter_pass.img);
             inter_pass.img.fmt = NULL;
             ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
                 .shader = &inter_pass.img.sh,

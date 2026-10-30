@@ -1578,6 +1578,24 @@ static void pl_render_tests(pl_gpu gpu)
         REQUIRE(pl_render_image(rr, &image, &target, &params));
         REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
 
+        // Hooks can leave a texture at RGB/MAINPRESUB. The split prepare
+        // path must sample it before dispatch rather than assume img.sh.
+        struct pl_frame prepared = image;
+        prepared.crop = (pl_rect2df) { .x1 = width, .y1 = height };
+        const struct pl_frame *frames[] = { &prepared };
+        const uint64_t signature[] = { 0xB000 + i };
+        const float timestamp[] = {0};
+        struct pl_frame_mix mix = {
+            .num_frames = 1, .frames = frames, .signatures = signature,
+            .timestamps = timestamp, .vsync_duration = 1.0f / 60.0f,
+        };
+        struct pl_render_params prep_params = params;
+        prep_params.frame_mixer = &pl_filter_oversample;
+        REQUIRE(pl_render_image_prepare(rr, &mix, &target, &prep_params, PL_PREPARE_PRE));
+        REQUIRE(pl_render_image_prepare(rr, &mix, &target, &prep_params, PL_PREPARE_POST));
+        REQUIRE(pl_render_image_mix(rr, &mix, &target, &prep_params));
+        REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+
         pl_mpv_user_shader_destroy(&hook);
     }
 
