@@ -297,7 +297,7 @@ static void pl_planar_tests(pl_gpu gpu)
     printf("pl_planar_tests:\n");
     REQUIRE_CMP(fmt->num_planes, ==, 3, "d");
 
-    const int width = 64, height = 32;
+    enum { width = 64, height = 32 };
     pl_tex tex = pl_tex_create(gpu, pl_tex_params(
         .w              = width,
         .h              = height,
@@ -1289,6 +1289,37 @@ static void pl_render_tests(pl_gpu gpu)
     }
     target.crop.x1 = target.crop.y1 = 0;
 
+    // Exercise the expensive polar sampling path with anti-ringing enabled.
+    // The generic scaler loop above covers every registered scaler, but does
+    // not cover the anti-ringing branch or the plane-scaler overrides used by
+    // mpv's scale/cscale/dscale options.
+    static const float antiring_strengths[] = { 0.25f, 0.8f, 1.0f };
+    for (int i = 0; i < PL_ARRAY_SIZE(antiring_strengths); i++) {
+        struct pl_render_params params = pl_render_default_params;
+        params.upscaler = &pl_filter_ewa_lanczos;
+        params.downscaler = &pl_filter_ewa_lanczos;
+        params.plane_upscaler = &pl_filter_ewa_lanczos;
+        params.plane_downscaler = &pl_filter_ewa_lanczos;
+        params.antiringing_strength = antiring_strengths[i];
+        printf("- testing EWA Lanczos anti-ringing strength %.2f (upscale)\n",
+               antiring_strengths[i]);
+        image.crop.x1 = width / 2.0;
+        image.crop.y1 = height / 2.0;
+        REQUIRE(pl_render_image(rr, &image, &target, &params));
+        pl_gpu_flush(gpu);
+        REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+
+        printf("- testing EWA Lanczos anti-ringing strength %.2f (downscale)\n",
+               antiring_strengths[i]);
+        image.crop.x1 = image.crop.y1 = 0;
+        target.crop.x1 = width / 2.0;
+        target.crop.y1 = height / 2.0;
+        REQUIRE(pl_render_image(rr, &image, &target, &params));
+        pl_gpu_flush(gpu);
+        REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+        target.crop.x1 = target.crop.y1 = 0;
+    }
+
     TEST_PARAMS(deband, iterations, 3);
     TEST_PARAMS(sigmoid, center, 1);
     TEST_PARAMS(color_map, intent, PL_INTENT_ABSOLUTE_COLORIMETRIC);
@@ -1525,6 +1556,31 @@ static void pl_render_tests(pl_gpu gpu)
         .vsync_duration = 1.6,
     };
     REQUIRE(pl_render_image_mix(rr, &mix, &target, &mix_params));
+
+    // Compile and execute every public frame mixer. This is intentionally a
+    // direct mix rather than a queue test so a failure identifies the filter
+    // implementation instead of queue timing behavior.
+    const struct pl_frame *mixer_frames[] = {
+        &image, &image, &image, &image, &image,
+    };
+    uint64_t mixer_signatures[] = { 0xF001, 0xF002, 0xF003, 0xF004, 0xF005 };
+    float mixer_timestamps[] = { -2.0f, -1.0f, 0.0f, 1.0f, 2.0f };
+    struct pl_frame_mix filter_mix = {
+        .num_frames = PL_ARRAY_SIZE(mixer_frames),
+        .frames = mixer_frames,
+        .signatures = mixer_signatures,
+        .timestamps = mixer_timestamps,
+        .vsync_duration = 1.0f,
+    };
+    for (int i = 0; i < pl_num_frame_mixers; i++) {
+        struct pl_render_params filter_params = {
+            .frame_mixer = pl_frame_mixers[i].filter,
+        };
+        printf("- testing frame mixer `%s`\n", pl_frame_mixers[i].name);
+        REQUIRE(pl_render_image_mix(rr, &filter_mix, &target, &filter_params));
+        pl_gpu_flush(gpu);
+        REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+    }
 
     // Test inferring frame mix
     inferred_target = target;
@@ -2122,6 +2178,98 @@ static struct pl_hook_res noop_hook(void *priv, const struct pl_hook_params *par
     return (struct pl_hook_res) {0};
 }
 
+static void pl_ycbcr_quality_tests(pl_gpu gpu, pl_renderer rr,
+                                   const struct pl_frame *source)
+{
+    enum pl_fmt_caps caps = PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE;
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, caps);
+    if (!fmt) {
+        printf("- no readable RGBA8 target, skipping YCbCr quality tests\n");
+        return;
+    }
+
+    const struct {
+        int width, height;
+        const char *name;
+    } cases[] = {
+        { 646, 510, "upscale" },
+        { 162, 128, "downscale" },
+    };
+
+    struct pl_color_map_params color_map = pl_color_map_default_params;
+    color_map.tone_mapping_function = &pl_tone_map_bt2390;
+    struct pl_peak_detect_params peak_detect = pl_peak_detect_default_params;
+    peak_detect.allow_delayed = false;
+    struct pl_render_params params = pl_render_default_params;
+    params.upscaler = &pl_filter_ewa_lanczos;
+    params.downscaler = &pl_filter_ewa_lanczos;
+    params.plane_upscaler = &pl_filter_ewa_lanczos;
+    params.plane_downscaler = &pl_filter_ewa_lanczos;
+    params.antiringing_strength = 0.8f;
+    params.color_map_params = &color_map;
+    if (gpu->limits.max_ssbo_size)
+        params.peak_detect_params = &peak_detect;
+
+    struct pl_frame image = *source;
+    image.color = pl_color_space_hdr10;
+    for (int n = 0; n < PL_ARRAY_SIZE(cases); n++) {
+        printf("- testing multi-plane HDR EWA Lanczos/anti-ringing %s\n",
+               cases[n].name);
+        pl_tex tex = pl_tex_create(gpu, &(struct pl_tex_params) {
+            .format = fmt,
+            .w = cases[n].width,
+            .h = cases[n].height,
+            .renderable = true,
+            .host_readable = true,
+        });
+        REQUIRE(tex);
+
+        struct pl_frame target = {
+            .num_planes = 1,
+            .planes = {{
+                .texture = tex,
+                .components = 4,
+                .component_mapping = { 0, 1, 2, 3 },
+            }},
+            .repr = {
+                .sys = PL_COLOR_SYSTEM_RGB,
+                .levels = PL_COLOR_LEVELS_FULL,
+                .bits.color_depth = 8,
+            },
+            .color = pl_color_space_srgb,
+        };
+        REQUIRE(pl_render_image(rr, &image, &target, &params));
+        REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+
+        size_t row_pitch = PL_ALIGN2(cases[n].width * fmt->texel_size,
+                                     gpu->limits.align_tex_xfer_pitch);
+        size_t size = row_pitch * cases[n].height;
+        uint8_t *pixels = malloc(size);
+        REQUIRE(pixels);
+        memset(pixels, 0, size);
+        REQUIRE(pl_tex_download(gpu, &(struct pl_tex_transfer_params) {
+            .tex = tex,
+            .ptr = pixels,
+            .row_pitch = row_pitch,
+        }));
+
+        uint8_t min_value = UINT8_MAX, max_value = 0;
+        for (int y = 0; y < cases[n].height; y++) {
+            const uint8_t *row = pixels + y * row_pitch;
+            for (int x = 0; x < cases[n].width; x++) {
+                const uint8_t *pixel = row + x * fmt->texel_size;
+                for (int c = 0; c < 3; c++) {
+                    min_value = PL_MIN(min_value, pixel[c]);
+                    max_value = PL_MAX(max_value, pixel[c]);
+                }
+            }
+        }
+        REQUIRE(min_value < max_value);
+        free(pixels);
+        pl_tex_destroy(gpu, &tex);
+    }
+}
+
 static void pl_ycbcr_tests(pl_gpu gpu)
 {
     const int depth = 16;
@@ -2188,6 +2336,8 @@ static void pl_ycbcr_tests(pl_gpu gpu)
 
         REQUIRE(pl_upload_plane(gpu, &img.planes[i], &src_tex[i], &data[i]));
     }
+
+    pl_ycbcr_quality_tests(gpu, rr, &img);
 
     // This co-sites chroma pixels with pixels in the RGB image, meaning we
     // get an exact round-trip when sampling both ways. This makes it useful

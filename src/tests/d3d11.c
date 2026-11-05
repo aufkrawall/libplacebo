@@ -15,7 +15,7 @@ int main()
     if (!dxgi)
         return SKIP;
 
-    __typeof__(&CreateDXGIFactory1) pCreateDXGIFactory1 =
+    PL_TYPEOF(&CreateDXGIFactory1) pCreateDXGIFactory1 =
         (void *) GetProcAddress(dxgi, "CreateDXGIFactory1");
     if (!pCreateDXGIFactory1)
         return SKIP;

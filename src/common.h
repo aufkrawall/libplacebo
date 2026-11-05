@@ -36,6 +36,12 @@
 #include <stdlib.h>
 #include <inttypes.h>
 
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__cplusplus)
+// The MSVC C headers omit the C11 max_align_t typedef. On the Windows ABI,
+// double has the platform's maximum fundamental alignment.
+typedef double max_align_t;
+#endif
+
 #if defined(__MINGW32__) && !defined(__clang__)
 #define PL_PRINTF(fmt, va) __attribute__ ((format(gnu_printf, fmt, va))) \
                            __attribute__ ((nonnull(fmt)))
@@ -46,7 +52,61 @@
 #define PL_PRINTF(fmt, va)
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PL_NOINLINE __declspec(noinline)
+#define PL_PACKED
+#define PL_PACKED_BEGIN __pragma(pack(push, 1))
+#define PL_PACKED_END __pragma(pack(pop))
+
+static inline unsigned pl_msvc_popcount64(uint64_t x)
+{
+    unsigned count = 0;
+    while (x) {
+        count += x & 1;
+        x >>= 1;
+    }
+    return count;
+}
+
+static inline unsigned pl_msvc_clz64(uint64_t x)
+{
+    unsigned count = 0;
+    uint64_t bit = UINT64_C(1) << 63;
+    while (bit && !(x & bit)) {
+        count++;
+        bit >>= 1;
+    }
+    return count;
+}
+
+static inline unsigned pl_msvc_ctz32(uint32_t x)
+{
+    unsigned count = 0;
+    while (x && !(x & 1)) {
+        count++;
+        x >>= 1;
+    }
+    return count;
+}
+
+static inline int pl_msvc_ffs64(uint64_t x)
+{
+    return x ? (int) pl_msvc_ctz32((uint32_t) x) +
+               ((uint32_t) x ? 1 : 33 + (int) pl_msvc_ctz32(x >> 32)) : 0;
+}
+
+#define __builtin_clzll(x)     pl_msvc_clz64((uint64_t) (x))
+#define __builtin_ctz(x)       pl_msvc_ctz32((uint32_t) (x))
+#define __builtin_ffsll(x)     pl_msvc_ffs64((uint64_t) (x))
+#define __builtin_popcount(x)  pl_msvc_popcount64((uint32_t) (x))
+#define __builtin_popcountl(x) pl_msvc_popcount64((unsigned long) (x))
+#define __builtin_popcountll(x) pl_msvc_popcount64((uint64_t) (x))
+#else
 #define PL_NOINLINE __attribute__((noinline))
+#define PL_PACKED __attribute__((__packed__))
+#define PL_PACKED_BEGIN
+#define PL_PACKED_END
+#endif
 
 #ifndef __has_attribute
 #define __has_attribute(x) 0
@@ -103,7 +163,7 @@
 // Swaps two variables
 #define PL_SWAP(a, b)              \
     do {                           \
-        __typeof__ (a) _tmp = (a); \
+        PL_TYPEOF(a) _tmp = (a);   \
         (a) = (b);                 \
         (b) = _tmp;                \
     } while (0)
@@ -186,7 +246,11 @@ typedef atomic_uint_fast32_t pl_rc_t;
 
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define pl_unreachable() do { assert(!"unreachable"); __assume(0); } while (0)
+#else
 #define pl_unreachable() (assert(!"unreachable"), __builtin_unreachable())
+#endif
 
 // Helper for parameter validation
 #define pl_require(ctx, expr)                                   \

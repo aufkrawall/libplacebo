@@ -3920,7 +3920,7 @@ static struct params_info render_params_info(const struct pl_render_params *para
         params.lut = NULL;
     }
 
-#define CLEAR(field) field = (__typeof__(field)) {0}
+#define CLEAR(field) field = (PL_TYPEOF(field)) {0}
 
     // Clear out fields only relevant to pl_render_image_mix
     CLEAR(params.frame_mixer);

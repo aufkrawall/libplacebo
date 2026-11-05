@@ -1,0 +1,338 @@
+#include "gpu_tests.h"
+#include "d3d12/gpu.h"
+
+#include <libplacebo/d3d12.h>
+
+static LRESULT CALLBACK test_window_proc(HWND window, UINT message,
+                                         WPARAM wparam, LPARAM lparam)
+{
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+static void present_and_check_color_space(pl_swapchain sw,
+                                          const struct pl_color_space *hint,
+                                          DXGI_FORMAT expected_format,
+                                          DXGI_COLOR_SPACE_TYPE expected_csp,
+                                          bool allow_sdr_fallback)
+{
+    pl_swapchain_colorspace_hint(sw, hint);
+    struct pl_swapchain_frame frame;
+    REQUIRE(pl_swapchain_start_frame(sw, &frame));
+    pl_tex_clear(sw->gpu, frame.fbo, (float[4]) { 0.1f, 0.2f, 0.3f, 1.0f });
+
+    IDXGISwapChain3 *dxgi = pl_d3d12_swapchain_unwrap(sw);
+    REQUIRE(dxgi);
+    DXGI_SWAP_CHAIN_DESC1 desc;
+    REQUIRE(SUCCEEDED(IDXGISwapChain3_GetDesc1(dxgi, &desc)));
+    bool expected_output =
+        (expected_csp == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
+         frame.color_space.transfer == PL_COLOR_TRC_PQ) ||
+        (expected_csp == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 &&
+         frame.color_space.transfer == PL_COLOR_TRC_SCRGB) ||
+        (expected_csp == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
+         frame.color_space.transfer == PL_COLOR_TRC_SRGB);
+    if (expected_output) {
+        REQUIRE(desc.Format == expected_format);
+    } else {
+        REQUIRE(allow_sdr_fallback);
+        REQUIRE(frame.color_space.transfer == PL_COLOR_TRC_SRGB);
+    }
+    IDXGISwapChain3_Release(dxgi);
+
+    REQUIRE(pl_swapchain_submit_frame(sw));
+    pl_swapchain_swap_buffers(sw);
+}
+
+static void swapchain_test(pl_d3d12 d3d12)
+{
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    const wchar_t *class_name = L"libplacebo-d3d12-test";
+    WNDCLASSW window_class = {
+        .lpfnWndProc = test_window_proc,
+        .hInstance = instance,
+        .lpszClassName = class_name,
+    };
+    RegisterClassW(&window_class);
+    HWND window = CreateWindowExW(0, class_name, L"libplacebo D3D12 test",
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 96, 96,
+        NULL, NULL, instance, NULL);
+    REQUIRE(window);
+
+    pl_swapchain sw = pl_d3d12_create_swapchain(d3d12,
+        pl_d3d12_swapchain_params(
+            .window = window,
+            .width = 64,
+            .height = 64,
+            .sync_interval = 0,
+            .allow_tearing = true));
+    REQUIRE(sw);
+    REQUIRE(pl_swapchain_latency(sw) >= 1);
+
+    int width = 64, height = 64;
+    REQUIRE(pl_swapchain_resize(sw, &width, &height));
+    REQUIRE(width == 64 && height == 64);
+    for (int i = 0; i < 4; i++) {
+        struct pl_swapchain_frame frame;
+        REQUIRE(pl_swapchain_start_frame(sw, &frame));
+        pl_tex_clear(sw->gpu, frame.fbo,
+                     (float[4]) { i / 4.0f, 0.25f, 0.5f, 1.0f });
+        REQUIRE(pl_swapchain_submit_frame(sw));
+        pl_swapchain_swap_buffers(sw);
+    }
+
+    width = 80;
+    height = 48;
+    REQUIRE(pl_swapchain_resize(sw, &width, &height));
+    REQUIRE(width == 80 && height == 48);
+    present_and_check_color_space(sw, &pl_color_space_hdr10,
+        DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, true);
+
+    struct pl_color_space scrgb = {
+        .primaries = PL_COLOR_PRIM_BT_709,
+        .transfer = PL_COLOR_TRC_SCRGB,
+        .hdr = pl_color_space_hdr10.hdr,
+    };
+    present_and_check_color_space(sw, &scrgb,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, true);
+
+    present_and_check_color_space(sw, &pl_color_space_srgb,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false);
+
+    pl_swapchain_destroy(&sw);
+
+    // VRR on DXGI requires a tearing-enabled swapchain. A synchronized
+    // swapchain must omit this flag even when the caller generally permits
+    // tearing, so display-resample observes a fixed VBlank clock.
+    sw = pl_d3d12_create_swapchain(d3d12,
+        pl_d3d12_swapchain_params(
+            .window = window,
+            .width = 64,
+            .height = 64,
+            .sync_interval = 1,
+            .allow_tearing = true));
+    REQUIRE(sw);
+    IDXGISwapChain3 *vsync_dxgi = pl_d3d12_swapchain_unwrap(sw);
+    REQUIRE(vsync_dxgi);
+    DXGI_SWAP_CHAIN_DESC1 vsync_desc;
+    REQUIRE(SUCCEEDED(IDXGISwapChain3_GetDesc1(vsync_dxgi, &vsync_desc)));
+    REQUIRE(!(vsync_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING));
+    IDXGISwapChain3_Release(vsync_dxgi);
+    struct pl_swapchain_frame vsync_frame;
+    REQUIRE(pl_swapchain_start_frame(sw, &vsync_frame));
+    pl_tex_clear(sw->gpu, vsync_frame.fbo,
+                 (float[4]) { 0.2f, 0.1f, 0.3f, 1.0f });
+    REQUIRE(pl_swapchain_submit_frame(sw));
+    pl_swapchain_swap_buffers(sw);
+    pl_swapchain_destroy(&sw);
+
+    DestroyWindow(window);
+    UnregisterClassW(class_name, instance);
+}
+
+static void descriptor_arena_test(pl_d3d12 d3d12)
+{
+    struct d3d12_desc_range first, second, recycled;
+    REQUIRE(pl_d3d12_desc_acquire(d3d12->gpu,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, &first));
+    REQUIRE(pl_d3d12_desc_acquire(d3d12->gpu,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, &second));
+    REQUIRE(first.heap == second.heap);
+    REQUIRE(first.start == 0);
+    REQUIRE(second.start == 16);
+    pl_gpu_finish(d3d12->gpu);
+
+    REQUIRE(pl_d3d12_desc_acquire(d3d12->gpu,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, &recycled));
+    REQUIRE(recycled.heap == first.heap);
+    REQUIRE(recycled.start == 0);
+    pl_gpu_finish(d3d12->gpu);
+}
+
+static void streaming_upload_rollover_test(pl_d3d12 d3d12)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(d3d12->gpu);
+    ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(d3d12->gpu);
+    REQUIRE(cmd);
+
+    const uint32_t data = 0x12345678;
+    ID3D12Resource *first, *second;
+    size_t first_offset, second_offset;
+    REQUIRE(pl_d3d12_stream_upload(d3d12->gpu, &data, sizeof(data), 4,
+                                   &first, &first_offset));
+    REQUIRE(first_offset < p->upload.size);
+
+    // Force the next allocation onto a fresh upload page while a command
+    // list is open. The rollover must neither submit nor close that list.
+    int current_cmd = p->current_cmd;
+    uint64_t last_submit = p->last_submit;
+    p->upload.used = p->upload.size;
+    REQUIRE(pl_d3d12_stream_upload(d3d12->gpu, &data, sizeof(data), 4,
+                                   &second, &second_offset));
+    REQUIRE(second != first);
+    REQUIRE(second_offset == 0);
+    REQUIRE(p->current_cmd == current_cmd);
+    REQUIRE(p->last_submit == last_submit);
+    REQUIRE(p->current_cmd >= 0);
+    REQUIRE(p->cmds.elem[p->current_cmd].open);
+
+    // This marker is also validated by the D3D12 debug layer. It would emit
+    // COMMAND_LIST_CLOSED if rollover invalidated the cached pointer.
+    ID3D12GraphicsCommandList_SetMarker(cmd, 0, "post-rollover", 13);
+    pl_gpu_finish(d3d12->gpu);
+}
+
+static void fence_interop_format(pl_d3d12 d3d12, DXGI_FORMAT resource_format,
+                                 DXGI_FORMAT plane0, DXGI_FORMAT plane1)
+{
+    ID3D12Resource *video = NULL;
+    ID3D12Fence *fence = NULL;
+    D3D12_HEAP_PROPERTIES heap = { .Type = D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC desc = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = 64,
+        .Height = 64,
+        .DepthOrArraySize = 1,
+        .MipLevels = 1,
+        .Format = resource_format,
+        .SampleDesc.Count = 1,
+        .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    HRESULT hr = ID3D12Device_CreateCommittedResource(d3d12->device, &heap,
+        D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, NULL,
+        &IID_ID3D12Resource, (void **) &video);
+    if (FAILED(hr)) {
+        printf("D3D12 video format %d is unavailable, skipping interop test\n",
+               resource_format);
+        return;
+    }
+    REQUIRE(SUCCEEDED(ID3D12Device_CreateFence(d3d12->device, 0,
+        D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **) &fence)));
+
+    pl_tex y = pl_d3d12_wrap(d3d12->gpu, pl_d3d12_wrap_params(
+        .resource = video, .format = plane0,
+        .width = 64, .height = 64, .plane_slice = 0));
+    pl_tex uv = pl_d3d12_wrap(d3d12->gpu, pl_d3d12_wrap_params(
+        .resource = video, .format = plane1,
+        .width = 32, .height = 32, .plane_slice = 1));
+    REQUIRE(y && uv);
+    REQUIRE(SUCCEEDED(ID3D12CommandQueue_Signal(d3d12->queue, fence, 1)));
+    pl_d3d12_release_ex(d3d12->gpu, pl_d3d12_release_params(
+        .tex = y, .state = D3D12_RESOURCE_STATE_COMMON,
+        .wait = { fence, 1 }));
+    pl_d3d12_release_ex(d3d12->gpu, pl_d3d12_release_params(
+        .tex = uv, .state = D3D12_RESOURCE_STATE_COMMON,
+        .wait = { fence, 1 }));
+    REQUIRE(pl_d3d12_hold_ex(d3d12->gpu, pl_d3d12_hold_params(
+        .tex = y, .state = D3D12_RESOURCE_STATE_COMMON,
+        .signal = { fence, 2 })));
+    REQUIRE(pl_d3d12_hold_ex(d3d12->gpu, pl_d3d12_hold_params(
+        .tex = uv, .state = D3D12_RESOURCE_STATE_COMMON,
+        .signal = { fence, 3 })));
+    pl_gpu_finish(d3d12->gpu);
+    REQUIRE(ID3D12Fence_GetCompletedValue(fence) >= 3);
+
+    pl_tex_destroy(d3d12->gpu, &uv);
+    pl_tex_destroy(d3d12->gpu, &y);
+    ID3D12Fence_Release(fence);
+    ID3D12Resource_Release(video);
+}
+
+static void fence_interop_test(pl_d3d12 d3d12)
+{
+    fence_interop_format(d3d12, DXGI_FORMAT_NV12,
+                         DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM);
+    fence_interop_format(d3d12, DXGI_FORMAT_P010,
+                         DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM);
+    // FFmpeg exposes 12-bit 4:2:0 surfaces through DXGI P016. The plane view
+    // formats are identical to P010, but the resource format still needs its
+    // own wrap/state/fence coverage.
+    fence_interop_format(d3d12, DXGI_FORMAT_P016,
+                         DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM);
+}
+
+static void array_interop_test(pl_d3d12 d3d12)
+{
+    ID3D12Resource *video = NULL;
+    D3D12_HEAP_PROPERTIES heap = { .Type = D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC desc = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = 64,
+        .Height = 64,
+        .DepthOrArraySize = 2,
+        .MipLevels = 1,
+        .Format = DXGI_FORMAT_NV12,
+        .SampleDesc.Count = 1,
+        .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    HRESULT hr = ID3D12Device_CreateCommittedResource(d3d12->device, &heap,
+        D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, NULL,
+        &IID_ID3D12Resource, (void **) &video);
+    if (FAILED(hr)) {
+        printf("D3D12 NV12 arrays are unavailable, skipping array interop test\n");
+        return;
+    }
+
+    pl_tex y = pl_d3d12_wrap(d3d12->gpu, pl_d3d12_wrap_params(
+        .resource = video, .format = DXGI_FORMAT_R8_UNORM,
+        .width = 64, .height = 64, .array_slice = 1, .plane_slice = 0));
+    pl_tex uv = pl_d3d12_wrap(d3d12->gpu, pl_d3d12_wrap_params(
+        .resource = video, .format = DXGI_FORMAT_R8G8_UNORM,
+        .width = 32, .height = 32, .array_slice = 1, .plane_slice = 1));
+    REQUIRE(y && uv);
+
+    unsigned subresource = UINT_MAX;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    REQUIRE(pl_d3d12_unwrap(d3d12->gpu, y, &subresource, &format) == video);
+    REQUIRE(subresource == 1);
+    REQUIRE(format == DXGI_FORMAT_R8_UNORM);
+    REQUIRE(pl_d3d12_unwrap(d3d12->gpu, uv, &subresource, &format) == video);
+    REQUIRE(subresource == 3);
+    REQUIRE(format == DXGI_FORMAT_R8G8_UNORM);
+
+    pl_tex_destroy(d3d12->gpu, &uv);
+    pl_tex_destroy(d3d12->gpu, &y);
+    ID3D12Resource_Release(video);
+}
+
+static void imported_context_test(pl_log log, pl_d3d12 source)
+{
+    pl_d3d12 imported = pl_d3d12_create(log, pl_d3d12_params(
+        .device = source->device,
+        .queue = source->queue,
+        .min_feature_level = D3D_FEATURE_LEVEL_11_0));
+    REQUIRE(imported);
+    REQUIRE(imported->device == source->device);
+    REQUIRE(imported->queue == source->queue);
+    REQUIRE(imported->adapter_luid.LowPart == source->adapter_luid.LowPart);
+    REQUIRE(imported->adapter_luid.HighPart == source->adapter_luid.HighPart);
+    pl_d3d12_destroy(&imported);
+}
+
+int main(void)
+{
+    pl_log log = pl_test_logger();
+    pl_d3d12 d3d12 = pl_d3d12_create(log, pl_d3d12_params(
+        .force_software = true,
+        .debug = true));
+    if (!d3d12)
+        return SKIP;
+
+    pl_log_level_update(log, PL_LOG_INFO);
+    // The D3D12 backend must expose the native compute-group limit so the
+    // polar scaler can select the fastest legal tile dimensions. Keeping a
+    // stale software cap here silently regresses full-resolution EWA paths.
+    REQUIRE(d3d12->gpu->glsl.max_group_threads ==
+            D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP);
+    imported_context_test(log, d3d12);
+    gpu_shader_tests(d3d12->gpu);
+    descriptor_arena_test(d3d12);
+    streaming_upload_rollover_test(d3d12);
+    fence_interop_test(d3d12);
+    array_interop_test(d3d12);
+    swapchain_test(d3d12);
+    pl_d3d12_destroy(&d3d12);
+    return 0;
+}

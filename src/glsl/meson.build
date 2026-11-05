@@ -29,10 +29,6 @@ if glslang_req.auto() and shaderc.found()
 
 elif not glslang_req.disabled()
 
-  glslang_deps = [
-    cxx.find_library('glslang-default-resource-limits', required: false)
-  ]
-
   # meson doesn't respect generator expressions in INTERFACE_LINK_LIBRARIES
   # https://github.com/mesonbuild/meson/issues/8232
   # TODO: Use the following once it's fixed
@@ -40,9 +36,21 @@ elif not glslang_req.disabled()
 
   vulkan_sdk = get_option('vulkan-sdk')
   vulkan_lib_dirs = []
+  glslang_header_deps = []
   if vulkan_sdk != ''
     vulkan_lib_dirs += [vulkan_sdk / 'lib']
+    # A manually supplied Vulkan/glslang SDK must be self-contained. Passing
+    # only its library directory made clang-cl/MSVC builds depend on an
+    # unrelated global INCLUDE value for glslang/build_info.h and the C++ API
+    # headers used by glslang.cc.
+    glslang_header_deps += declare_dependency(
+      include_directories: include_directories(
+        vulkan_sdk / 'include', is_system: true))
   endif
+  glslang_deps = [
+    cxx.find_library('glslang-default-resource-limits', required: false,
+                     dirs: vulkan_lib_dirs)
+  ]
   prefer_static = get_option('prefer_static')
   found_lib = false
   foreach arg : [[prefer_static, false], [not prefer_static, glslang_req]]
@@ -59,7 +67,8 @@ elif not glslang_req.disabled()
 
     # Glslang 15.0.0 moved some code around, add also linking to glslang, while
     # this is not needed for older versions, it will still work.
-    glslang_deps += cxx.find_library('glslang', required: required, static: static)
+    glslang_deps += cxx.find_library('glslang', required: required, static: static,
+                                     dirs: vulkan_lib_dirs)
 
     if static
       glslang_deps += [
@@ -78,8 +87,10 @@ elif not glslang_req.disabled()
     break
   endforeach
 
-  if found_lib and cc.has_header('glslang/build_info.h')
-    glslang = declare_dependency(dependencies: glslang_deps)
+  if found_lib and cc.has_header('glslang/build_info.h',
+                                 dependencies: glslang_header_deps)
+    glslang = declare_dependency(
+      dependencies: glslang_deps + glslang_header_deps)
   endif
 
 endif

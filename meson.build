@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '388': 'add native Direct3D 12 GPU, swapchain and resource interop API',
       '387': 'change the units of pl_dovi_metadata.comp.pivots and pl_dovi_metadata.nlq, add pl_dovi_nlq_data.hdr_in_max',
       '386': 'add pl_queue_set_status() and pl_queue_get_status()',
       '385': 'add pl_compositor.repr/color/chroma_location and pl_input.chroma_location',
@@ -424,29 +425,45 @@ conf_internal.set('BUILD_FIX_VER', fixver)
 conf_internal.set('PL_DEBUG_ABORT', get_option('debug-abort'))
 
 
-### Global build options
-build_opts = [
-  # Warnings
-  '-Wundef', '-Wshadow', '-Wparentheses', '-Wpointer-arith',
-  '-fno-math-errno', '-fno-signed-zeros', '-fno-trapping-math',
-]
-
-link_args = []
-
 cc = meson.get_compiler('c')
 cxx = meson.get_compiler('cpp')
+msvc_syntax = cc.get_argument_syntax() == 'msvc'
 
-c_opts = [
-  '-D_ISOC99_SOURCE', '-D_ISOC11_SOURCE', '-D_GNU_SOURCE', '-U__STRICT_ANSI__',
-  '-Wmissing-prototypes',
+### Global build options
+build_opts = []
+c_opts = []
+cpp_opts = []
+link_args = []
 
-  # Warnings to ignore
-  '-Wno-sign-compare', '-Wno-unused-parameter',
-  '-Wno-missing-field-initializers', '-Wno-type-limits',
+if cc.get_id() == 'msvc'
+  # MSVC exposes C11 atomics behind this opt-in even with /std:c11. libplacebo
+  # uses them for refcounts and the pl_gpu cache pointer.
+  if not cc.has_argument('/experimental:c11atomics')
+    error('MSVC C11 atomic support is required')
+  endif
+  c_opts += ['/experimental:c11atomics']
+  cpp_opts += ['/Zc:preprocessor']
+endif
 
-  # Warnings to treat as errors
-  '-Werror=implicit-function-declaration',
-]
+if not msvc_syntax
+  build_opts += [
+    # Warnings
+    '-Wundef', '-Wshadow', '-Wparentheses', '-Wpointer-arith',
+    '-fno-math-errno', '-fno-signed-zeros', '-fno-trapping-math',
+  ]
+
+  c_opts += [
+    '-D_ISOC99_SOURCE', '-D_ISOC11_SOURCE', '-D_GNU_SOURCE', '-U__STRICT_ANSI__',
+    '-Wmissing-prototypes',
+
+    # Warnings to ignore
+    '-Wno-sign-compare', '-Wno-unused-parameter',
+    '-Wno-missing-field-initializers', '-Wno-type-limits',
+
+    # Warnings to treat as errors
+    '-Werror=implicit-function-declaration',
+  ]
+endif
 
 if cc.has_argument('-Wincompatible-pointer-types')
   c_opts += ['-Werror=incompatible-pointer-types']
@@ -482,7 +499,8 @@ if host_machine.system() == 'windows'
     subdir('win32')
 endif
 
-add_project_arguments(build_opts + c_opts, language: ['c'])
+add_project_arguments(c_opts, language: ['c'])
+add_project_arguments(cpp_opts, language: ['cpp'])
 add_project_arguments(build_opts, language: ['c', 'cpp'])
 add_project_link_arguments(link_args, language: ['c', 'cpp'])
 

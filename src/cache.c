@@ -284,17 +284,19 @@ uint64_t pl_cache_signature(pl_cache cache)
 #define CACHE_VERSION 1
 #define PAD_ALIGN(x)  PL_ALIGN2(x, sizeof(uint32_t))
 
-struct __attribute__((__packed__)) cache_header {
+PL_PACKED_BEGIN
+struct PL_PACKED cache_header {
     char     magic[8] PL_NONSTRING;
     uint32_t version;
     uint32_t num_entries;
 };
 
-struct __attribute__((__packed__)) cache_entry {
+struct PL_PACKED cache_entry {
     uint64_t key;
     uint64_t size;
     uint64_t hash;
 };
+PL_PACKED_END
 
 pl_static_assert(sizeof(struct cache_header) % alignof(struct cache_entry) == 0);
 

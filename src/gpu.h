@@ -32,7 +32,7 @@
 // This struct must be the first member of the gpu's priv struct. The `pl_gpu`
 // helpers will cast the priv struct to this struct!
 
-#define GPU_PFN(name) __typeof__(pl_##name) *name
+#define GPU_PFN(name) PL_TYPEOF(pl_##name) *name
 struct pl_gpu_fns {
     // This is a pl_dispatch used (on the pl_gpu itself!) for the purposes of
     // dispatching compute shaders for performing various emulation tasks (e.g.

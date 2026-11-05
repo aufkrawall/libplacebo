@@ -8,7 +8,8 @@ foreach h : headers
   if (h.contains('internal') or
       h.contains('dav1d') and not dav1d.found() or
       h.contains('libav') and not libav_found or
-      h.contains('d3d11') and not d3d11_header)
+      h.contains('d3d11') and not d3d11_header or
+      h.contains('d3d12') and not d3d12_header)
     continue
   endif
 
@@ -26,9 +27,14 @@ foreach h : headers
 
 endforeach
 
-test_opts = ['-Wall', '-Wextra', '-Wpedantic']
-if cc.has_argument('-Wc23-extensions')
-  test_opts += ['-Wno-c23-extensions']
+test_opts = []
+if msvc_syntax
+  test_opts += ['/W4']
+else
+  test_opts += ['-Wall', '-Wextra', '-Wpedantic']
+  if cc.has_argument('-Wc23-extensions')
+    test_opts += ['-Wno-c23-extensions']
+  endif
 endif
 
 static_library('test_include', test_include_sources,

@@ -122,9 +122,9 @@ static inline int pl_static_mutex_unlock(pl_static_mutex *mutex)
 typedef HANDLE pl_thread;
 #define PL_THREAD_VOID unsigned __stdcall
 #define PL_THREAD_RETURN() return 0
+typedef unsigned (__stdcall *pl_thread_fn)(void *);
 
-static inline int pl_thread_create(pl_thread *thread,
-                                   PL_THREAD_VOID (*fun)(void *),
+static inline int pl_thread_create(pl_thread *thread, pl_thread_fn fun,
                                    void *__restrict arg)
 {
     *thread = (HANDLE) _beginthreadex(NULL, 0, fun, arg, 0, NULL);

@@ -23,6 +23,14 @@
 #include <stdint.h>
 #include <string.h>
 
+// MSVC exposes GNU-style __typeof__ in C mode, but not in C++. Keep the
+// allocation helpers usable from the C++ shader compiler translation units.
+#if defined(_MSC_VER) && !defined(__clang__) && defined(__cplusplus)
+#define PL_TYPEOF(x) decltype(x)
+#else
+#define PL_TYPEOF(x) __typeof__(x)
+#endif
+
 // Unlike standard malloc, `size` may be 0, in which case this returns an empty
 // allocation which can still be used as a parent for other allocations.
 void *pl_alloc(void *parent, size_t size);
@@ -40,11 +48,11 @@ static inline void *pl_calloc(void *parent, size_t count, size_t size)
 
 // Variants of the above which resolve to sizeof(*ptr)
 #define pl_alloc_ptr(parent, ptr) \
-    (__typeof__(ptr)) pl_alloc(parent, sizeof(*(ptr)))
+    (PL_TYPEOF(ptr)) pl_alloc(parent, sizeof(*(ptr)))
 #define pl_zalloc_ptr(parent, ptr) \
-    (__typeof__(ptr)) pl_zalloc(parent, sizeof(*(ptr)))
+    (PL_TYPEOF(ptr)) pl_zalloc(parent, sizeof(*(ptr)))
 #define pl_calloc_ptr(parent, num, ptr) \
-    (__typeof__(ptr)) pl_calloc(parent, num, sizeof(*(ptr)))
+    (PL_TYPEOF(ptr)) pl_calloc(parent, num, sizeof(*(ptr)))
 
 // Helper function to allocate a struct and immediately assign it
 #define pl_alloc_struct(parent, type, ...) \
@@ -79,7 +87,7 @@ char *pl_str0dup0(void *parent, const char *str);
 char *pl_strndup0(void *parent, const char *str, size_t size);
 
 #define pl_memdup_ptr(parent, ptr) \
-    (__typeof__(ptr)) pl_memdup(parent, ptr, sizeof(*(ptr)))
+    (PL_TYPEOF(ptr)) pl_memdup(parent, ptr, sizeof(*(ptr)))
 
 // Helper functions for allocating public/private pairs, done by allocating
 // `priv` at the address of `pub` + sizeof(pub), rounded up to the maximum
@@ -91,10 +99,10 @@ char *pl_strndup0(void *parent, const char *str, size_t size);
     (void *) ((uintptr_t) (pub) + PL_ALIGN_MEM(sizeof(*(pub))))
 
 #define pl_alloc_obj(parent, ptr, priv) \
-    (__typeof__(ptr)) pl_alloc(parent, PL_ALIGN_MEM(sizeof(*(ptr))) + sizeof(priv))
+    (PL_TYPEOF(ptr)) pl_alloc(parent, PL_ALIGN_MEM(sizeof(*(ptr))) + sizeof(priv))
 
 #define pl_zalloc_obj(parent, ptr, priv) \
-    (__typeof__(ptr)) pl_zalloc(parent, PL_ALIGN_MEM(sizeof(*(ptr))) + sizeof(priv))
+    (PL_TYPEOF(ptr)) pl_zalloc(parent, PL_ALIGN_MEM(sizeof(*(ptr))) + sizeof(priv))
 
 // Helper functions for dealing with arrays
 
@@ -196,7 +204,7 @@ char *pl_strndup0(void *parent, const char *str, size_t size);
 // Wrapper for dealing with non-PL_ARRAY arrays
 #define PL_ARRAY_APPEND_RAW(parent, arr, idxvar, ...)                           \
     do {                                                                        \
-        PL_ARRAY(__typeof__((arr)[0])) _arr = { (arr), (idxvar) };              \
+        PL_ARRAY(PL_TYPEOF((arr)[0])) _arr = { (arr), (idxvar) };               \
         PL_ARRAY_APPEND(parent, _arr, __VA_ARGS__);                             \
         (arr) = _arr.elem;                                                      \
         (idxvar) = _arr.num;                                                    \

@@ -35,7 +35,7 @@ struct has_std_to_chars_impl {
     template <typename CT>
     static auto _(CT s) -> decltype(std::to_chars(s, s, std::declval<T>()), std::true_type{});
     static auto _(...) -> std::false_type;
-    static constexpr bool value = decltype(_((char *){}))::value;
+    static constexpr bool value = decltype(_(static_cast<char *>(nullptr)))::value;
 };
 
 template <typename T>
@@ -69,7 +69,8 @@ struct has_std_from_chars_impl {
     template <typename CT>
     static auto _(CT s) -> decltype(std::from_chars(s, s, std::declval<T&>()), std::true_type{});
     static auto _(...) -> std::false_type;
-    static constexpr bool value = decltype(_((const char *){}))::value;
+    static constexpr bool value =
+        decltype(_(static_cast<const char *>(nullptr)))::value;
 };
 
 template <typename T>

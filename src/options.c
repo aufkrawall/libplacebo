@@ -954,7 +954,7 @@ static bool parse_scaler_preset(opt_ctx p, pl_str str, void *out)
             .names  = (const struct named * const * ) NAMES,                    \
             .size   = sizeof(struct {                                           \
                 const struct named *dummy;                                      \
-                pl_static_assert(offsetof(__typeof__(*NAMES[0]), name) == 0);   \
+                pl_static_assert(offsetof(PL_TYPEOF(*NAMES[0]), name) == 0);   \
                 pl_static_assert(SIZEOF(FIELD) ==                               \
                                  sizeof(const struct named *));                 \
             }),                                                                 \

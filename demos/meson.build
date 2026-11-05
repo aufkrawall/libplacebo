@@ -13,12 +13,18 @@ foreach dep : ffmpeg_deps
   ffmpeg_found = ffmpeg_found and dep.found()
 endforeach
 
+demo_opt_args = msvc_syntax ? ['/O2'] : ['-O2']
+nuklear_args = demo_opt_args
+if not msvc_syntax
+  nuklear_args += ['-Wno-missing-prototypes']
+endif
+
 nuklear = disabler()
 nuklear_inc = include_directories('./3rdparty/nuklear')
 if cc.has_header('nuklear.h', include_directories: nuklear_inc)
   nuklear_lib = static_library('nuklear',
     include_directories: nuklear_inc,
-    c_args: ['-O2', '-Wno-missing-prototypes'],
+    c_args: nuklear_args,
     dependencies: [ libplacebo, libm ],
     sources: 'ui.c',
   )
@@ -153,14 +159,14 @@ endif
 if components.get('vk-proc-addr')
   executable('video-filtering', 'video-filtering.c',
     dependencies: [ libplacebo, pl_clock, pl_thread, vulkan_loader, vulkan_headers ],
-    c_args: '-O2',
+    c_args: demo_opt_args,
     link_args: link_args,
     link_depends: link_depends,
   )
 
   executable('multigpu-bench', 'multigpu-bench.c',
     dependencies: [ libplacebo, pl_clock, vulkan_loader, vulkan_headers ],
-    c_args: '-O2',
+    c_args: demo_opt_args,
     link_args: link_args,
     link_depends: link_depends,
   )

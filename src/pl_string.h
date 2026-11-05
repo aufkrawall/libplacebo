@@ -26,26 +26,39 @@ typedef struct pl_str {
     size_t len;
 } pl_str;
 
+#ifdef __cplusplus
+#define PL_STR_INIT(...) pl_str { __VA_ARGS__ }
+#else
+#define PL_STR_INIT(...) (pl_str) { __VA_ARGS__ }
+#endif
+
 // For formatting with "%.*s"
 #define PL_STR_FMT(str) (int)((str).len), ((str).buf ? (char *)((str).buf) : "")
 
 static inline pl_str pl_str0(const char *str)
 {
-    return (pl_str) {
+    return PL_STR_INIT(
         .buf = (uint8_t *) str,
         .len = str ? strlen(str) : 0,
-    };
+    );
 }
 
 // Macro version of pl_str0, for constants
-#define PL_STR0(str) ((pl_str) { (uint8_t *) (str), (str) ? strlen(str) : 0 })
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__cplusplus)
+#define PL_STR0(str) { (uint8_t *) (str), sizeof(str) - 1 }
+#elif defined(_MSC_VER) && !defined(__clang__)
+#define PL_STR0(str) PL_STR_INIT((uint8_t *) (str), sizeof(str) - 1)
+#else
+#define PL_STR0(str) PL_STR_INIT((uint8_t *) (str), \
+                                 (str) ? strlen(str) : 0)
+#endif
 
 static inline pl_str pl_strdup(void *alloc, pl_str str)
 {
-    return (pl_str) {
+    return PL_STR_INIT(
         .buf = (uint8_t *) (str.len ? pl_memdup(alloc, str.buf, str.len) : NULL),
         .len = str.len,
-    };
+    );
 }
 
 // Always returns a valid string
@@ -137,7 +150,7 @@ static inline pl_str pl_str_take(pl_str str, size_t len)
 static inline pl_str pl_str_drop(pl_str str, size_t len)
 {
     if (len >= str.len)
-        return (pl_str) { .buf = NULL, .len = 0 };
+        return PL_STR_INIT(.buf = NULL, .len = 0);
 
     str.buf += len;
     str.len -= len;

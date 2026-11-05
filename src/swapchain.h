@@ -24,7 +24,7 @@
 // This struct must be the first member of the swapchains's priv struct. The
 // `pl_swapchain` helpers will cast the priv struct to this struct!
 
-#define SW_PFN(name) __typeof__(pl_swapchain_##name) *name
+#define SW_PFN(name) PL_TYPEOF(pl_swapchain_##name) *name
 struct pl_sw_fns {
     // This destructor follows the same rules as `pl_gpu_fns`
     void (*destroy)(pl_swapchain sw);

@@ -1,0 +1,530 @@
+/*
+ * This file is part of libplacebo.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#include <math.h>
+
+#include "gpu.h"
+#include "../swapchain.h"
+
+struct d3d12_swapchain {
+    struct pl_sw_fns impl;
+    struct pl_d3d12_swapchain_params params;
+    struct d3d12_ctx *ctx;
+    IDXGISwapChain3 *swapchain;
+    HANDLE latency_event;
+    pl_tex backbuffer;
+    DXGI_FORMAT format;
+    DXGI_COLOR_SPACE_TYPE color_space;
+    struct pl_color_space output_csp;
+    bool tearing;
+    int latency;
+};
+
+static bool check_color_space(struct d3d12_swapchain *p,
+                              DXGI_COLOR_SPACE_TYPE color_space)
+{
+    UINT support = 0;
+    HRESULT hr = IDXGISwapChain3_CheckColorSpaceSupport(p->swapchain,
+                                                        color_space, &support);
+    return SUCCEEDED(hr) &&
+           (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT);
+}
+
+static bool check_format(struct d3d12_ctx *ctx, DXGI_FORMAT format)
+{
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support = { .Format = format };
+    HRESULT hr = ID3D12Device_CheckFeatureSupport(ctx->dev,
+        D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support));
+    if (FAILED(hr))
+        return false;
+    UINT wanted = D3D12_FORMAT_SUPPORT1_TEXTURE2D |
+                  D3D12_FORMAT_SUPPORT1_RENDER_TARGET |
+                  D3D12_FORMAT_SUPPORT1_DISPLAY;
+    return (support.Support1 & wanted) == wanted;
+}
+
+static DXGI_FORMAT pick_format(struct d3d12_swapchain *p,
+                               const struct pl_color_space *hint)
+{
+    if (p->params.format != DXGI_FORMAT_UNKNOWN)
+        return p->params.format;
+    if (p->params.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 &&
+        check_format(p->ctx, DXGI_FORMAT_R16G16B16A16_FLOAT))
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if ((p->params.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+         p->params.color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020) &&
+        check_format(p->ctx, DXGI_FORMAT_R10G10B10A2_UNORM))
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    if ((p->params.color_bits > 10 || p->params.alpha_bits > 8 ||
+         hint->transfer == PL_COLOR_TRC_SCRGB) &&
+        check_format(p->ctx, DXGI_FORMAT_R16G16B16A16_FLOAT))
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if ((pl_color_transfer_is_hdr(hint->transfer) ||
+         pl_color_primaries_is_wide_gamut(hint->primaries) ||
+         p->params.color_bits > 8) && p->params.alpha_bits <= 2 &&
+        check_format(p->ctx, DXGI_FORMAT_R10G10B10A2_UNORM))
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    return check_format(p->ctx, DXGI_FORMAT_R8G8B8A8_UNORM)
+         ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+}
+
+static uint16_t hdr_u16(float value, float scale)
+{
+    if (!isfinite(value))
+        return 0;
+    return lroundf(PL_CLAMP(value * scale, 0.0f, 65535.0f));
+}
+
+static uint32_t hdr_u32(float value, float scale)
+{
+    if (!isfinite(value))
+        return 0;
+    return llround(PL_CLAMP((double) value * scale, 0.0,
+                            (double) UINT32_MAX));
+}
+
+static DXGI_HDR_METADATA_HDR10 hdr10_metadata(const struct pl_hdr_metadata *hdr)
+{
+    return (DXGI_HDR_METADATA_HDR10) {
+        .RedPrimary = { hdr_u16(hdr->prim.red.x, 50000.0f),
+                        hdr_u16(hdr->prim.red.y, 50000.0f) },
+        .GreenPrimary = { hdr_u16(hdr->prim.green.x, 50000.0f),
+                          hdr_u16(hdr->prim.green.y, 50000.0f) },
+        .BluePrimary = { hdr_u16(hdr->prim.blue.x, 50000.0f),
+                         hdr_u16(hdr->prim.blue.y, 50000.0f) },
+        .WhitePoint = { hdr_u16(hdr->prim.white.x, 50000.0f),
+                        hdr_u16(hdr->prim.white.y, 50000.0f) },
+        .MaxMasteringLuminance = hdr_u32(hdr->max_luma, 1.0f),
+        .MinMasteringLuminance = hdr_u32(hdr->min_luma, 10000.0f),
+        .MaxContentLightLevel = hdr_u16(hdr->max_cll, 1.0f),
+        .MaxFrameAverageLightLevel = hdr_u16(hdr->max_fall, 1.0f),
+    };
+}
+
+static struct pl_color_space output_color_space(
+    DXGI_COLOR_SPACE_TYPE color_space, const struct pl_color_space *hint)
+{
+    struct pl_color_space output;
+    switch (color_space) {
+    case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
+        output = (struct pl_color_space) {
+            .primaries = PL_COLOR_PRIM_BT_709,
+            .transfer = PL_COLOR_TRC_SCRGB,
+        };
+        break;
+    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
+        output = pl_color_space_hdr10;
+        break;
+    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020:
+        output = (struct pl_color_space) {
+            .primaries = PL_COLOR_PRIM_BT_2020,
+            .transfer = PL_COLOR_TRC_GAMMA22,
+        };
+        break;
+    default:
+        return pl_color_space_srgb;
+    }
+    output.hdr = hint->hdr;
+    return output;
+}
+
+static bool resize_buffers(pl_swapchain sw, int width, int height,
+                           DXGI_FORMAT format)
+{
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    if (p->backbuffer) {
+        PL_ERR(sw, "Cannot resize a D3D12 swapchain while a frame is active");
+        return false;
+    }
+    DXGI_SWAP_CHAIN_DESC1 desc;
+    if (FAILED(IDXGISwapChain3_GetDesc1(p->swapchain, &desc)))
+        return false;
+    width = PL_DEF(width, (int) desc.Width);
+    height = PL_DEF(height, (int) desc.Height);
+    if (width == desc.Width && height == desc.Height && format == desc.Format)
+        return true;
+
+    // ResizeBuffers requires every queue reference to the old backbuffers to
+    // be retired first. Resize is rare and is the one deliberately blocking
+    // swapchain operation.
+    pl_gpu_finish(sw->gpu);
+    HRESULT hr = IDXGISwapChain3_ResizeBuffers(p->swapchain, desc.BufferCount,
+        PL_MAX(width, 1), PL_MAX(height, 1), format, desc.Flags);
+    if (FAILED(hr)) {
+        pl_d3d12_after_error(p->ctx, hr);
+        PL_ERR(sw, "D3D12 swapchain resize failed: %s",
+               pl_d3d12_hresult_to_str(hr));
+        return false;
+    }
+    p->format = format;
+    return true;
+}
+
+static bool apply_color_config(pl_swapchain sw,
+                               const struct pl_color_space *hint,
+                               bool initial)
+{
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    DXGI_FORMAT old_format = p->format;
+    DXGI_COLOR_SPACE_TYPE old_color_space = p->color_space;
+    DXGI_FORMAT format = pick_format(p, hint);
+    if (!resize_buffers(sw, 0, 0, format) && format != p->format) {
+        PL_WARN(sw, "Falling back to the existing D3D12 swapchain format");
+        format = p->format;
+    }
+
+    DXGI_COLOR_SPACE_TYPE color_space =
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    if (p->params.color_space != DXGI_COLOR_SPACE_CUSTOM) {
+        color_space = p->params.color_space;
+    } else if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    } else if (format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+               pl_color_transfer_is_hdr(hint->transfer))
+    {
+        color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    } else if (pl_color_primaries_is_wide_gamut(hint->primaries)) {
+        color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020;
+    }
+
+    if (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
+        format != DXGI_FORMAT_R10G10B10A2_UNORM)
+    {
+        PL_WARN(sw, "HDR10 requires an RGB10_A2 swapchain; falling back to SDR");
+        color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
+    struct pl_color_space output = output_color_space(color_space, hint);
+
+    if (!check_color_space(p, color_space)) {
+        PL_WARN(sw, "DXGI color space %d is unavailable; falling back to SDR",
+                (int) color_space);
+        color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        output = pl_color_space_srgb;
+        if (!check_color_space(p, color_space)) {
+            PL_ERR(sw, "DXGI exposes no usable SDR presentation color space");
+            return false;
+        }
+    }
+    HRESULT hr = IDXGISwapChain3_SetColorSpace1(p->swapchain, color_space);
+    if (FAILED(hr)) {
+        pl_d3d12_after_error(p->ctx, hr);
+        return false;
+    }
+
+    IDXGISwapChain4 *swapchain4 = NULL;
+    if (SUCCEEDED(IDXGISwapChain3_QueryInterface(p->swapchain,
+            &IID_IDXGISwapChain4, (void **) &swapchain4)))
+    {
+        bool hdr = color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        DXGI_HDR_METADATA_HDR10 metadata = hdr10_metadata(&output.hdr);
+        hr = IDXGISwapChain4_SetHDRMetaData(swapchain4,
+            hdr ? DXGI_HDR_METADATA_TYPE_HDR10 : DXGI_HDR_METADATA_TYPE_NONE,
+            hdr ? sizeof(metadata) : 0, hdr ? &metadata : NULL);
+        if (FAILED(hr)) {
+            PL_WARN(sw, "Setting HDR10 metadata failed: %s",
+                    pl_d3d12_hresult_to_str(hr));
+            output.hdr = (struct pl_hdr_metadata) {0};
+        }
+        IDXGISwapChain4_Release(swapchain4);
+    }
+
+    if (initial || format != old_format || color_space != old_color_space) {
+        PL_INFO(sw, "D3D12 swapchain: format %s, color space %d",
+                pl_d3d12_dxgi_format_name(format), (int) color_space);
+    }
+    p->format = format;
+    p->color_space = color_space;
+    p->output_csp = output;
+    return true;
+}
+
+static void sw_destroy(pl_swapchain sw)
+{
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    if (p->backbuffer) {
+        pl_d3d12_hold_ex(sw->gpu, pl_d3d12_hold_params(
+            .tex = p->backbuffer,
+            .state = D3D12_RESOURCE_STATE_PRESENT));
+        pl_tex_destroy(sw->gpu, &p->backbuffer);
+    }
+    pl_gpu_finish(sw->gpu);
+    if (p->latency_event)
+        CloseHandle(p->latency_event);
+    SAFE_RELEASE(p->swapchain);
+    pl_free((void *) sw);
+}
+
+static int sw_latency(pl_swapchain sw)
+{
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    return p->latency;
+}
+
+static bool sw_resize(pl_swapchain sw, int *width, int *height)
+{
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    DXGI_SWAP_CHAIN_DESC1 desc;
+    if (FAILED(IDXGISwapChain3_GetDesc1(p->swapchain, &desc)))
+        return false;
+    int w = PL_DEF(*width, (int) desc.Width);
+    int h = PL_DEF(*height, (int) desc.Height);
+    if (!resize_buffers(sw, w, h, p->format))
+        return false;
+    *width = w;
+    *height = h;
+    return true;
+}
+
+static void sw_colorspace_hint(pl_swapchain sw,
+                               const struct pl_color_space *hint)
+{
+    apply_color_config(sw, hint, false);
+}
+
+static bool sw_start_frame(pl_swapchain sw,
+                           struct pl_swapchain_frame *out_frame)
+{
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    if (p->ctx->is_failed || p->backbuffer)
+        return false;
+    if (p->latency_event) {
+        DWORD wait = WaitForSingleObject(p->latency_event, 1000);
+        if (wait != WAIT_OBJECT_0)
+            return false;
+    }
+
+    UINT index = IDXGISwapChain3_GetCurrentBackBufferIndex(p->swapchain);
+    ID3D12Resource *resource = NULL;
+    HRESULT hr = IDXGISwapChain3_GetBuffer(p->swapchain, index,
+        &IID_ID3D12Resource, (void **) &resource);
+    if (FAILED(hr)) {
+        pl_d3d12_after_error(p->ctx, hr);
+        return false;
+    }
+    D3D12_RESOURCE_DESC desc = pl_d3d12_resource_desc(resource);
+    p->backbuffer = pl_d3d12_wrap(sw->gpu, pl_d3d12_wrap_params(
+        .resource = resource,
+        .format = desc.Format,
+        .width = desc.Width,
+        .height = desc.Height));
+    ID3D12Resource_Release(resource);
+    if (!p->backbuffer)
+        return false;
+    pl_d3d12_release_ex(sw->gpu, pl_d3d12_release_params(
+        .tex = p->backbuffer,
+        .state = D3D12_RESOURCE_STATE_PRESENT));
+
+    int bits = 0;
+    pl_fmt fmt = p->backbuffer->params.format;
+    for (int i = 0; i < fmt->num_components; i++)
+        bits = PL_MAX(bits, fmt->component_depth[i]);
+    *out_frame = (struct pl_swapchain_frame) {
+        .fbo = p->backbuffer,
+        .flipped = false,
+        .color_repr = {
+            .sys = PL_COLOR_SYSTEM_RGB,
+            .levels = PL_COLOR_LEVELS_FULL,
+            .alpha = PL_ALPHA_UNKNOWN,
+            .bits = { .sample_depth = bits, .color_depth = bits },
+        },
+        .color_space = p->output_csp,
+    };
+    return true;
+}
+
+static bool sw_submit_frame(pl_swapchain sw)
+{
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    if (!p->backbuffer)
+        return false;
+    bool ok = pl_d3d12_hold_ex(sw->gpu, pl_d3d12_hold_params(
+        .tex = p->backbuffer,
+        .state = D3D12_RESOURCE_STATE_PRESENT));
+    pl_tex_destroy(sw->gpu, &p->backbuffer);
+    return ok && !p->ctx->is_failed;
+}
+
+static void sw_swap_buffers(pl_swapchain sw)
+{
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    UINT interval = PL_MIN(PL_MAX(p->params.sync_interval, 0), 4);
+    UINT flags = interval == 0 && p->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
+    HRESULT hr = IDXGISwapChain3_Present(p->swapchain, interval, flags);
+    if (hr == DXGI_STATUS_OCCLUDED)
+        return;
+    if (FAILED(hr))
+        pl_d3d12_after_error(p->ctx, hr);
+}
+
+static const struct pl_sw_fns swapchain_fns = {
+    .destroy = sw_destroy,
+    .latency = sw_latency,
+    .resize = sw_resize,
+    .colorspace_hint = sw_colorspace_hint,
+    .start_frame = sw_start_frame,
+    .submit_frame = sw_submit_frame,
+    .swap_buffers = sw_swap_buffers,
+};
+
+static IDXGISwapChain3 *create_swapchain(struct d3d12_ctx *ctx,
+    const struct pl_d3d12_swapchain_params *params, DXGI_FORMAT format,
+    bool *out_tearing, int *out_latency)
+{
+    IDXGIFactory2 *factory = NULL;
+    IDXGIFactory5 *factory5 = NULL;
+    IDXGISwapChain1 *swapchain1 = NULL;
+    IDXGISwapChain3 *swapchain3 = NULL;
+    HRESULT hr;
+    if (!ctx->adapter || FAILED(IDXGIAdapter1_GetParent(ctx->adapter,
+            &IID_IDXGIFactory2, (void **) &factory)))
+        return NULL;
+
+    UINT interval = PL_MIN(PL_MAX(params->sync_interval, 0), 4);
+    BOOL tearing = FALSE;
+    // DXGI variable-refresh-rate presentation requires a tearing-enabled
+    // swapchain. Do not even advertise that capability for synchronized
+    // presentation: display-resample must run against a fixed VBlank clock.
+    if (interval == 0 && params->allow_tearing &&
+        SUCCEEDED(IDXGIFactory2_QueryInterface(factory,
+            &IID_IDXGIFactory5, (void **) &factory5)))
+    {
+        IDXGIFactory5_CheckFeatureSupport(factory5,
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing));
+    }
+    int latency = PL_DEF(params->max_frame_latency, ctx->max_frame_latency);
+    int buffers = PL_DEF(params->buffer_count, latency + 1);
+    buffers = PL_MIN(PL_MAX(buffers, 2), DXGI_MAX_SWAP_CHAIN_BUFFERS);
+    latency = PL_MIN(PL_MAX(latency, 1), buffers - 1);
+    UINT width = PL_DEF(params->width, 1);
+    UINT height = PL_DEF(params->height, 1);
+    if (params->window && !params->width && !params->height) {
+        RECT rc;
+        if (GetClientRect(params->window, &rc)) {
+            width = PL_MAX(rc.right - rc.left, 1);
+            height = PL_MAX(rc.bottom - rc.top, 1);
+        }
+    }
+    DXGI_SWAP_CHAIN_DESC1 desc = {
+        .Width = width,
+        .Height = height,
+        .Format = format,
+        .SampleDesc = { .Count = 1 },
+        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        .BufferCount = buffers,
+        .Scaling = DXGI_SCALING_STRETCH,
+        .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        .AlphaMode = params->window ? DXGI_ALPHA_MODE_IGNORE
+                                    : DXGI_ALPHA_MODE_PREMULTIPLIED,
+        .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                 (tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0),
+    };
+    if (params->window) {
+        hr = IDXGIFactory2_CreateSwapChainForHwnd(factory,
+            (IUnknown *) ctx->queue, params->window, &desc, NULL, NULL,
+            &swapchain1);
+    } else if (params->core_window) {
+        hr = IDXGIFactory2_CreateSwapChainForCoreWindow(factory,
+            (IUnknown *) ctx->queue, params->core_window, &desc, NULL,
+            &swapchain1);
+    } else {
+        hr = IDXGIFactory2_CreateSwapChainForComposition(factory,
+            (IUnknown *) ctx->queue, &desc, NULL, &swapchain1);
+    }
+    if (FAILED(hr)) {
+        pl_d3d12_after_error(ctx, hr);
+        goto done;
+    }
+    if (params->window)
+        IDXGIFactory2_MakeWindowAssociation(factory, params->window,
+            DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES |
+            DXGI_MWA_NO_PRINT_SCREEN);
+    if (FAILED(IDXGISwapChain1_QueryInterface(swapchain1,
+            &IID_IDXGISwapChain3, (void **) &swapchain3)))
+        goto done;
+    *out_tearing = tearing;
+    *out_latency = latency;
+
+done:
+    SAFE_RELEASE(swapchain1);
+    SAFE_RELEASE(factory5);
+    SAFE_RELEASE(factory);
+    return swapchain3;
+}
+
+IDXGISwapChain3 *pl_d3d12_swapchain_unwrap(pl_swapchain sw)
+{
+    if (!sw || !pl_d3d12_get(sw->gpu))
+        return NULL;
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    IDXGISwapChain3_AddRef(p->swapchain);
+    return p->swapchain;
+}
+
+pl_swapchain pl_d3d12_create_swapchain(
+    pl_d3d12 d3d12, const struct pl_d3d12_swapchain_params *params)
+{
+    if (!d3d12)
+        return NULL;
+    const struct pl_d3d12_swapchain_params defaults = {
+        PL_D3D12_SWAPCHAIN_DEFAULTS
+        .color_space = DXGI_COLOR_SPACE_CUSTOM,
+    };
+    params = PL_DEF(params, &defaults);
+    struct d3d12_ctx *ctx = PL_PRIV(d3d12);
+    struct pl_swapchain_t *sw = pl_zalloc_obj(NULL, sw,
+                                               struct d3d12_swapchain);
+    *sw = (struct pl_swapchain_t) {
+        .log = d3d12->gpu->log,
+        .gpu = d3d12->gpu,
+    };
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    *p = (struct d3d12_swapchain) {
+        .impl = swapchain_fns,
+        .params = *params,
+        .ctx = ctx,
+        .color_space = DXGI_COLOR_SPACE_CUSTOM,
+    };
+    DXGI_FORMAT initial = params->format != DXGI_FORMAT_UNKNOWN
+                        ? params->format : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (params->swapchain) {
+        p->swapchain = params->swapchain;
+        IDXGISwapChain3_AddRef(p->swapchain);
+        DXGI_SWAP_CHAIN_DESC1 desc;
+        if (FAILED(IDXGISwapChain3_GetDesc1(p->swapchain, &desc)))
+            goto error;
+        initial = desc.Format;
+        p->tearing = !!(desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        p->latency = PL_DEF(params->max_frame_latency,
+            PL_DEF(ctx->max_frame_latency,
+                   PL_MAX((int) desc.BufferCount - 1, 1)));
+    } else {
+        p->swapchain = create_swapchain(ctx, params, initial, &p->tearing,
+                                        &p->latency);
+        if (!p->swapchain)
+            goto error;
+    }
+    int interval = PL_MIN(PL_MAX(params->sync_interval, 0), 4);
+    PL_INFO(sw, "D3D12 presentation: sync interval %d, VRR/tearing %s",
+            interval, interval == 0 && p->tearing ? "enabled" : "blocked");
+    p->format = initial;
+
+    IDXGISwapChain2 *swapchain2 = NULL;
+    if (SUCCEEDED(IDXGISwapChain3_QueryInterface(p->swapchain,
+            &IID_IDXGISwapChain2, (void **) &swapchain2)))
+    {
+        IDXGISwapChain2_SetMaximumFrameLatency(swapchain2, p->latency);
+        p->latency_event =
+            IDXGISwapChain2_GetFrameLatencyWaitableObject(swapchain2);
+        IDXGISwapChain2_Release(swapchain2);
+    }
+    if (!apply_color_config(sw, &pl_color_space_srgb, true))
+        goto error;
+    return sw;
+
+error:
+    PL_FATAL(d3d12->gpu, "Failed creating D3D12 swapchain");
+    sw_destroy(sw);
+    return NULL;
+}

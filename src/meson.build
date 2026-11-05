@@ -46,7 +46,8 @@ int main(void) {
   atomic_init(&x32, 0);
 }'''
 
-if not cc.links(atomic_test)
+atomic_test_args = cc.get_id() == 'msvc' ? ['/experimental:c11atomics'] : []
+if not cc.links(atomic_test, args: atomic_test_args)
   build_deps += cc.find_library('atomic')
 endif
 
@@ -58,6 +59,7 @@ headers = [
   'common.h',
   'compositor.h',
   'd3d11.h',
+  'd3d12.h',
   'dispatch.h',
   'dither.h',
   'dummy.h',
@@ -161,6 +163,7 @@ components = configuration_data()
 ### Optional dependencies / components
 subdir('glsl')
 subdir('d3d11')
+subdir('d3d12')
 subdir('opengl')
 subdir('vulkan')
 
@@ -172,17 +175,18 @@ if lcms.found()
 endif
 
 # Check to see if libplacebo built this way is sane
-if not (components.get('vulkan') or components.get('opengl') or components.get('d3d11'))
+if not (components.get('vulkan') or components.get('opengl') or
+        components.get('d3d11') or components.get('d3d12'))
   warning('Building without any graphics API. libplacebo built this way still ' +
           'has some limited use (e.g. generating GLSL shaders), but most of ' +
           'its functionality will be missing or impaired!')
 endif
 
 has_spirv = components.get('shaderc') or components.get('glslang')
-needs_spirv = components.get('vulkan') or components.get('d3d11')
+needs_spirv = components.get('vulkan') or components.get('d3d11') or components.get('d3d12')
 if needs_spirv and not has_spirv
   warning('Building without any GLSL compiler (shaderc, glslang), but with ' +
-          'APIs required that require one (vulkan, d3d11). This build is very ' +
+          'APIs required that require one (vulkan, d3d11, d3d12). This build is very ' +
           'likely to be very limited in functionality!')
 endif
 

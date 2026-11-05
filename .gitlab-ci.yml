@@ -56,6 +56,7 @@ win32:
                       -Dtests=true
                       -Ddebug-abort=true
                       -Dd3d11=enabled
+                      -Dd3d12=enabled
                       -Dshaderc=disabled
                       -Dvk-proc-addr=disabled
                       --cross-file i686-w64-mingw32.meson
@@ -74,6 +75,7 @@ win64:
                       -Dtests=true
                       -Ddebug-abort=true
                       -Dd3d11=enabled
+                      -Dd3d12=enabled
                       -Dshaderc=disabled
                       -Dvk-proc-addr=disabled
                       --cross-file x86_64-w64-mingw32.meson

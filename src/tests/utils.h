@@ -125,7 +125,7 @@ static inline double random_f64(void)
 
 #define REQUIRE_CMP(a, op, b, fmt) do                                           \
 {                                                                               \
-    __typeof__(a) _va = (a), _vb = (b);                                         \
+    PL_TYPEOF(a) _va = (a), _vb = (b);                                         \
                                                                                 \
     if (!(_va op _vb)) {                                                        \
         fprintf(stderr, "=== FAILED: '"#a" "#op" "#b"' at "__FILE__":%d\n"      \

@@ -1,5 +1,5 @@
 gpu_tests = [
-  'vulkan.c', 'opengl_surfaceless.c', 'd3d11.c', 'dummy.c'
+  'vulkan.c', 'opengl_surfaceless.c', 'd3d11.c', 'd3d12.c', 'dummy.c'
 ]
 
 ts = []
@@ -35,9 +35,13 @@ if libav_found
 endif
 
 foreach t : ts
+  test_c_args = []
+  if not msvc_syntax
+    test_c_args += ['-Wno-unused-function']
+  endif
   e = executable('test.' + t['test'], [t['test']] + t.get('sources', []),
       objects: t.get('objects', []),
-      c_args: [ '-Wno-unused-function' ],
+      c_args: test_c_args,
       dependencies: t.get('deps', []),
       link_args: link_args,
       link_depends: link_depends,

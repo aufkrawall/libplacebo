@@ -45,6 +45,6 @@ pl_str pl_spirv_compile_glsl(pl_spirv spirv, void *alloc,
 struct spirv_compiler {
     const char *name;
     void (*destroy)(pl_spirv spirv);
-    __typeof__(pl_spirv_create) *create;
-    __typeof__(pl_spirv_compile_glsl) *compile;
+    PL_TYPEOF(pl_spirv_create) *create;
+    PL_TYPEOF(pl_spirv_compile_glsl) *compile;
 };

@@ -1,4 +1,4 @@
-struct __attribute__((__packed__)) {
+struct PL_PACKED {
 {% for var in macro.vars %}
     {{ var.ctype }} {{ var.name }};
 {% endfor %}
