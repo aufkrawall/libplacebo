@@ -496,6 +496,31 @@ static void describe_filter(pl_shader sh, const struct pl_filter_config *cfg,
     }
 }
 
+static void polar_antiring(pl_shader sh, uint8_t comp_mask, ident_t scale,
+                           bool normalized)
+{
+#pragma GLSL                                                    \
+    @for (c : comp_mask) {                                      \
+        cc = vec2($scale * c[@c]);                              \
+        @if (normalized) {                                     \
+            cc = (cc - vec2(ar_lo[@c])) * ar_scale[@c];         \
+        @} else {                                               \
+            ar_lo[@c] = min(ar_lo[@c], cc.x);                   \
+            ar_hi[@c] = max(ar_hi[@c], cc.x);                   \
+        @}                                                      \
+        cc.x = 1.0 - cc.x;                                      \
+        ww = cc + vec2(0.10);                                   \
+        ww = ww * ww;                                           \
+        ww = ww * ww;                                           \
+        ww = ww * ww;                                           \
+        ww = ww * ww;                                           \
+        ww = ww * ww;                                           \
+        ww = w * ww;                                            \
+        ar@c += ww * cc;                                        \
+        wwsum@c += ww;                                          \
+    @}
+}
+
 // Subroutine for computing and adding an individual texel contribution
 // If `in` is NULL, samples directly
 // If `in` is set, takes the pixel from inX[idx] where X is the component,
@@ -535,26 +560,14 @@ static void polar_sample(pl_shader sh, pl_filter filter,
         c = textureLod($tex, base + pt * vec2(offset), 0.0);    \
     @}                                                          \
     @for (c : comp_mask)                                        \
-        color[@c] += w * c[@c];                                 \
-    @if (use_ar) {                                              \
-        if (d <= ${const float: ar_radius}) {                   \
-            @for (c : comp_mask) {                              \
-                cc = vec2($scale * c[@c]);                      \
-                cc.x = 1.0 - cc.x;                              \
-                ww = cc + vec2(0.10);                           \
-                ww = ww * ww;                                   \
-                ww = ww * ww;                                   \
-                ww = ww * ww;                                   \
-                ww = ww * ww;                                   \
-                ww = ww * ww;                                   \
-                ww = w * ww;                                    \
-                ar@c += ww * cc;                                \
-                wwsum@c += ww;                                  \
-            @}                                                  \
-        }                                                       \
-    @}                                                          \
-    @if (maybe_skippable)                                       \
-        }
+        color[@c] += w * c[@c];
+    if (use_ar) {
+        GLSL("if (d <= "$" ) {\n", SH_FLOAT(ar_radius));
+        polar_antiring(sh, comp_mask, scale, false);
+        GLSL("}\n");
+    }
+    if (maybe_skippable)
+        GLSL("}\n");
 }
 
 // Variant of `polar_sample` for backends without specialization constants.
@@ -573,25 +586,43 @@ static void polar_sample_dynamic(pl_shader sh, ident_t tex, ident_t lut,
         wsum += w;                                              \
         c = textureLod($tex, base + pt * vec2(offset), 0.0);    \
         @for (c : comp_mask)                                    \
-            color[@c] += w * c[@c];                             \
-        @if (use_ar) {                                          \
-            if (d <= $ar_radius) {                              \
-                @for (c : comp_mask) {                          \
-                    cc = vec2($scale * c[@c]);                  \
-                    cc.x = 1.0 - cc.x;                          \
-                    ww = cc + vec2(0.10);                       \
-                    ww = ww * ww;                               \
-                    ww = ww * ww;                               \
-                    ww = ww * ww;                               \
-                    ww = ww * ww;                               \
-                    ww = ww * ww;                               \
-                    ww = w * ww;                                \
-                    ar@c += ww * cc;                            \
-                    wwsum@c += ww;                              \
-                @}                                              \
-            }                                                   \
-        @}                                                      \
+            color[@c] += w * c[@c];
+    if (use_ar) {
+        GLSL("if (d <= "$" ) {\n", ar_radius);
+        polar_antiring(sh, comp_mask, scale, false);
+        GLSL("}\n");
     }
+    GLSL("}\n");
+}
+
+static void polar_antiring_normalize(pl_shader sh, pl_filter filter,
+                                     ident_t tex, ident_t lut, ident_t scale,
+                                     uint8_t comp_mask)
+{
+    // The soft extrema use 32nd powers of values in [0,1]. Linear HDR and
+    // negative RGB otherwise reverse the lower bound or overflow. Keep the
+    // original SDR path, and revisit only the positive lobe when its samples
+    // need a wider working range. The filtered color itself is never clipped.
+    ident_t bound = SH_INT_DYN((int) ceilf(filter->radius_zero));
+    ident_t radius = SH_FLOAT_DYN(filter->radius);
+    ident_t ar_radius = SH_FLOAT_DYN(filter->radius_zero);
+#pragma GLSL                                                    \
+    bool ar_normalized = any(lessThan(ar_lo, vec4(0.0))) ||      \
+                         any(greaterThan(ar_hi, vec4(1.0)));    \
+    if (ar_normalized) {                                        \
+        vec4 ar_scale = 1.0 / (ar_hi - ar_lo);                   \
+        @for (c : comp_mask) {                                  \
+            ar@c = vec2(0.0);                                  \
+            wwsum@c = vec2(0.0);                               \
+        @}                                                      \
+        for (int y = 1 - $bound; y <= $bound; y++) {             \
+            for (int x = 1 - $bound; x <= $bound; x++) {         \
+                d = length(vec2(x, y) - fcoord);                \
+                if (d <= $ar_radius && d < $radius) {           \
+                    w = $lut(d / $radius);                     \
+                    c = textureLod($tex, base + pt * vec2(x, y), 0.0);
+    polar_antiring(sh, comp_mask, scale, true);
+    GLSL("}}}}\n");
 }
 
 struct sh_sampler_obj {
@@ -632,7 +663,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
 
     uint8_t cmask;
     float rx, ry, scalef;
-    ident_t src_tex, pos, pt, scale;
+    ident_t src_tex, pos, pt, scale, lut;
     if (!setup_src(sh, src, &src_tex, &pos, &pt, &rx, &ry, &cmask, &scalef, false, FASTEST))
         return false;
 
@@ -684,6 +715,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
     if (use_ar) {
 #pragma GLSL                                                                    \
         vec2 ww, cc;                                                            \
+        vec4 ar_lo = vec4(0.0), ar_hi = vec4(1.0);                             \
         @for (c : cmask)                                                        \
             vec2 ar@c = vec2(0.0), wwsum@c = vec2(0.0);
     }
@@ -715,7 +747,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
 
         // Note: SH_LUT_LITERAL might be faster in some specific cases, but not
         // by much, and it's catastrophically slow on other platforms.
-        ident_t lut = sh_lut(sh, sh_lut_params(
+        lut = sh_lut(sh, sh_lut_params(
             .object     = &obj->lut,
             .lut_type   = SH_LUT_TEXTURE,
             .var_type   = PL_VAR_FLOAT,
@@ -799,7 +831,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
 
         // Note: SH_LUT_LITERAL might be faster in some specific cases, but not by
         // much, and it's catastrophically slow on other platforms.
-        ident_t lut = sh_lut(sh, sh_lut_params(
+        lut = sh_lut(sh, sh_lut_params(
             .object     = &obj->lut,
             .lut_type   = SH_LUT_TEXTURE,
             .var_type   = PL_VAR_FLOAT,
@@ -993,12 +1025,17 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
         }
     }
 
+    if (use_ar)
+        polar_antiring_normalize(sh, obj->filter, src_tex, lut, scale, cmask);
+
 #pragma GLSL                                                                    \
     color = $scale / wsum * color;                                              \
     @if (use_ar) {                                                              \
         @for (c : cmask) {                                                      \
             ww = ar@c / wwsum@c;                                                \
             ww.x = 1.0 - ww.x;                                                  \
+            if (ar_normalized)                                                  \
+                ww = mix(vec2(ar_lo[@c]), vec2(ar_hi[@c]), ww);                 \
             w = clamp(color[@c], ww.x, ww.y);                                   \
             w = mix(w, dot(ww, vec2(0.5)), ww.x > ww.y);                        \
             color[@c] = mix(color[@c], w, ${float:cfg.antiring});               \
