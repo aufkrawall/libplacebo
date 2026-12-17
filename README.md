@@ -1,7 +1,20 @@
 # libplacebo
 
-[![gitlab-ci badge](https://code.videolan.org/videolan/libplacebo/badges/master/pipeline.svg)](https://code.videolan.org/videolan/libplacebo/pipelines)
-[![gitlab-ci coverage](https://code.videolan.org/videolan/libplacebo/badges/master/coverage.svg)](https://code.videolan.org/videolan/libplacebo/-/jobs/artifacts/master/file/coverage/index.html?job=gpu)
+> **Fork notice — D3D12 backend.** This is
+> [aufkrawall/libplacebo](https://github.com/aufkrawall/libplacebo), a fork of
+> [videolan/libplacebo](https://code.videolan.org/videolan/libplacebo) adding a
+> native **Direct3D 12 backend** (`src/d3d12/`, public API
+> `src/include/libplacebo/d3d12.h`: device/context, GPU resources, passes,
+> textures, DXGI swapchain incl. HDR10/scRGB output and tear/VRR presentation
+> flags, zero-copy external-texture interop, WARP + interop tests in
+> `src/tests/d3d12.c`) plus the renderer extensions used by the
+> [mpv D3D12 fork](https://github.com/aufkrawall/mpvd3d12va) (frame-synthesis
+> API `pl_synth_*`, HDR peak-detection parameters). Branch model: `master`
+> tracks videolan/libplacebo, `d3d12` is the integration branch rebased onto
+> it. Build with `-Dd3d12=enabled` (Windows 10 1607+, feature level 11_0); the
+> parent mpv fork's `build-release.py` and acceptance harness exercise it.
+> License: LGPL-2.1-or-later (see `LICENSE`), same as upstream. The upstream
+> GitLab CI badges were removed here; they referred to upstream pipelines.
 [![GitHub](https://img.shields.io/github/sponsors/haasn?logo=github)](https://github.com/sponsors/haasn)
 [![PayPal](https://img.shields.io/badge/donate-PayPal-blue.svg?logo=paypal)](https://www.paypal.com/cgi-bin/webscr?cmd=_s-xclick&hosted_button_id=SFJUTMPSZEAHC)
 [![Patreon](https://img.shields.io/badge/pledge-Patreon-red.svg?logo=patreon)](https://www.patreon.com/haasn)
