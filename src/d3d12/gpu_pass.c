@@ -733,6 +733,14 @@ static bool bind_descriptors(pl_gpu gpu,
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
                     return false;
+                // Copying a descriptor from a view that was never created
+                // would sample whatever the destination slot held last, so
+                // fail the pass instead.
+                if (!tex_p->has_srv) {
+                    PL_ERR(gpu, "Sampled D3D12 texture has no shader resource "
+                           "view (DENY_SHADER_RESOURCE)");
+                    return false;
+                }
                 source = tex_p->srv;
             } else {
                 if (!pl_d3d12_transition_tex(gpu, tex,
@@ -834,8 +842,12 @@ void pl_d3d12_pass_run(pl_gpu gpu,
     pl_pass pass = params->pass;
     struct pl_pass_d3d12 *pass_p = PL_PRIV(pass);
     struct d3d12_desc_range resources = {0}, samplers = {0};
-    if (!bind_descriptors(gpu, params, &resources, &samplers))
+    if (!bind_descriptors(gpu, params, &resources, &samplers)) {
+        // Dropping the pass leaves the target untouched; that must never be
+        // silent, or a frame presents unrendered content with no diagnosis.
+        PL_ERR(gpu, "Failed binding pass descriptors, pass dropped");
         goto done;
+    }
     ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
     if (!cmd)
         goto done;
