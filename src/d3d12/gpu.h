@@ -24,6 +24,14 @@ static inline D3D12_RESOURCE_DESC pl_d3d12_resource_desc(ID3D12Resource *res)
     return desc;
 }
 
+static inline D3D12_DESCRIPTOR_HEAP_DESC
+pl_d3d12_heap_desc(ID3D12DescriptorHeap *heap)
+{
+    D3D12_DESCRIPTOR_HEAP_DESC desc;
+    ID3D12DescriptorHeap_GetDesc(heap, &desc);
+    return desc;
+}
+
 static inline D3D12_CPU_DESCRIPTOR_HANDLE
 pl_d3d12_cpu_heap_start(ID3D12DescriptorHeap *heap)
 {
@@ -117,9 +125,12 @@ struct pl_gpu_d3d12 {
     int current_cmd;
     PL_ARRAY(struct d3d12_deferred) deferred;
     PL_ARRAY(struct d3d12_callback) callbacks;
+    bool in_callback; // completion callbacks are being run
     PL_ARRAY(struct d3d12_desc_page) desc_pages;
+    PL_ARRAY(ID3D12DescriptorHeap *) view_heaps; // unused, for recycling
 
     struct d3d12_stream upload;
+    PL_ARRAY(struct d3d12_stream) upload_retired; // full pages, for reuse
     D3D_FEATURE_LEVEL feature_level;
     D3D12_RESOURCE_BINDING_TIER binding_tier;
     bool no_compute;
@@ -139,7 +150,6 @@ uint64_t pl_d3d12_cmd_submit(pl_gpu gpu);
 void pl_d3d12_wait_fence(pl_gpu gpu, uint64_t value);
 void pl_d3d12_poll(pl_gpu gpu);
 void pl_d3d12_defer_release(pl_gpu gpu, IUnknown *object);
-void pl_d3d12_defer_release_pending(pl_gpu gpu, IUnknown *object);
 void pl_d3d12_schedule_callback(pl_gpu gpu, void (*callback)(void *), void *priv);
 void pl_d3d12_schedule_callback_pending(pl_gpu gpu, void (*callback)(void *), void *priv);
 void pl_d3d12_timer_start(pl_gpu gpu, pl_timer timer);
@@ -147,6 +157,17 @@ void pl_d3d12_timer_end(pl_gpu gpu, pl_timer timer);
 bool pl_d3d12_desc_acquire(pl_gpu gpu, D3D12_DESCRIPTOR_HEAP_TYPE type,
                            UINT count, struct d3d12_desc_range *out);
 
+// CPU-only descriptor heaps holding the views of a single resource. Zero-copy
+// video wraps and unwraps every plane of every frame, so these are recycled.
+bool pl_d3d12_view_heap_acquire(pl_gpu gpu, D3D12_DESCRIPTOR_HEAP_TYPE type,
+                                UINT count, ID3D12DescriptorHeap **out);
+void pl_d3d12_view_heap_release(pl_gpu gpu, ID3D12DescriptorHeap *heap);
+
+// Reserve `size` bytes in the current upload page. `map` is write-combined
+// memory, and must be written before the next submission.
+bool pl_d3d12_stream_alloc(pl_gpu gpu, size_t size, size_t align,
+                           uint8_t **map, ID3D12Resource **resource,
+                           size_t *offset);
 bool pl_d3d12_stream_upload(pl_gpu gpu, const void *data, size_t size,
                             size_t align, ID3D12Resource **resource,
                             size_t *offset);
@@ -179,6 +200,10 @@ struct pl_buf_d3d12 {
     bool has_srv;
     bool has_uav;
     uint64_t last_use;
+    // Fence of the last copy into `readback`, and whether that copy still
+    // holds the current contents of the entire buffer
+    uint64_t readback_fence;
+    bool readback_valid;
 };
 
 struct pl_tex_d3d12 {

@@ -5,27 +5,13 @@
 
 #include "gpu.h"
 
-static bool create_view_heap(pl_gpu gpu, UINT count,
-                             ID3D12DescriptorHeap **out)
-{
-    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
-    struct d3d12_ctx *ctx = p->ctx;
-    D3D12_DESCRIPTOR_HEAP_DESC desc = {
-        .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        .NumDescriptors = count,
-    };
-    D3D12(ID3D12Device_CreateDescriptorHeap(p->dev, &desc,
-        &IID_ID3D12DescriptorHeap, (void **) out));
-    return true;
-
-error:
-    return false;
-}
-
 void pl_d3d12_transition_buf(pl_gpu gpu, pl_buf buf,
                              D3D12_RESOURCE_STATES state)
 {
     struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
+    if (state & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+                 D3D12_RESOURCE_STATE_COPY_DEST))
+        buf_p->readback_valid = false; // about to be written
     if (buf_p->state == state)
         return;
 
@@ -105,6 +91,11 @@ bool pl_d3d12_record_bufs(pl_gpu gpu,
                                cpu, gpu_handle);
     if (params->timer)
         pl_d3d12_timer_end(gpu, params->timer);
+    // The transitions only cover buffers that were in a different state
+    for (int i = 0; i < params->num_buffers; i++) {
+        struct pl_buf_d3d12 *buf_p = PL_PRIV(params->buffers[i].buf);
+        buf_p->last_use = pl_d3d12_pending_fence(gpu);
+    }
     pl_free(resources);
     return ok && !ctx->is_failed;
 }
@@ -119,7 +110,8 @@ static bool init_views(pl_gpu gpu, pl_buf buf)
     if (!need_srv && !need_uav)
         return true;
 
-    if (!create_view_heap(gpu, need_srv + need_uav, &buf_p->view_heap))
+    if (!pl_d3d12_view_heap_acquire(gpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                    need_srv + need_uav, &buf_p->view_heap))
         return false;
 
     UINT inc = ID3D12Device_GetDescriptorHandleIncrementSize(
@@ -179,7 +171,7 @@ void pl_d3d12_buf_destroy(pl_gpu gpu, pl_buf buf)
     struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
     if (buf_p->map && buf_p->resource)
         ID3D12Resource_Unmap(buf_p->resource, 0, NULL);
-    pl_d3d12_defer_release(gpu, (IUnknown *) buf_p->view_heap);
+    pl_d3d12_view_heap_release(gpu, buf_p->view_heap);
     pl_d3d12_defer_release(gpu, (IUnknown *) buf_p->readback);
     pl_d3d12_defer_release(gpu, (IUnknown *) buf_p->resource);
     pl_free((void *) buf);
@@ -304,16 +296,10 @@ error:
     return false;
 }
 
-bool pl_d3d12_buf_read(pl_gpu gpu, pl_buf buf, size_t offset, void *dest,
-                       size_t size)
+// Record a copy of the given range into the CPU-visible readback resource
+static bool stage_readback(pl_gpu gpu, pl_buf buf, size_t offset, size_t size)
 {
     struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
-    if (buf_p->map) {
-        if (buf_p->last_use)
-            pl_d3d12_wait_fence(gpu, buf_p->last_use);
-        memcpy(dest, buf_p->map + offset, size);
-        return true;
-    }
     if (!ensure_readback(gpu, buf))
         return false;
 
@@ -323,9 +309,32 @@ bool pl_d3d12_buf_read(pl_gpu gpu, pl_buf buf, size_t offset, void *dest,
         return false;
     ID3D12GraphicsCommandList_CopyBufferRegion(cmd, buf_p->readback, offset,
                                                buf_p->resource, offset, size);
-    uint64_t fence = pl_d3d12_cmd_submit(gpu);
-    buf_p->last_use = fence;
-    pl_d3d12_wait_fence(gpu, fence);
+    buf_p->last_use = buf_p->readback_fence = pl_d3d12_pending_fence(gpu);
+    buf_p->readback_valid = offset == 0 && size >= buf->params.size;
+    return true;
+}
+
+bool pl_d3d12_buf_read(pl_gpu gpu, pl_buf buf, size_t offset, void *dest,
+                       size_t size)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
+    if (buf_p->map) {
+        if (buf_p->last_use)
+            pl_d3d12_wait_fence(gpu, buf_p->last_use);
+        memcpy(dest, buf_p->map + offset, size);
+        return true;
+    }
+
+    // A preceding `pl_buf_poll` already staged the contents. Waiting for that
+    // copy is free once the poll reported the buffer as idle, whereas a new
+    // copy would queue up behind everything submitted in the meantime.
+    if (!buf_p->readback_valid && !stage_readback(gpu, buf, offset, size))
+        return false;
+    // Leave an unrelated command list that is being recorded alone
+    if (buf_p->readback_fence > p->last_submit)
+        pl_d3d12_cmd_submit(gpu);
+    pl_d3d12_wait_fence(gpu, buf_p->readback_fence);
 
     void *map = NULL;
     D3D12_RANGE range = { offset, offset + size };
@@ -344,6 +353,8 @@ void pl_d3d12_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset, pl_buf src,
     struct pl_buf_d3d12 *src_p = PL_PRIV(src);
     struct pl_buf_d3d12 *dst_p = PL_PRIV(dst);
     if (dst_p->map) {
+        if (dst_p->last_use)
+            pl_d3d12_wait_fence(gpu, dst_p->last_use);
         if (src_p->map) {
             if (src_p->last_use)
                 pl_d3d12_wait_fence(gpu, src_p->last_use);
@@ -375,6 +386,14 @@ bool pl_d3d12_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
     if (!buf_p->last_use)
+        return false;
+
+    // Reading back a buffer that lives in a DEFAULT heap requires a GPU copy.
+    // Make it part of what is being polled for: otherwise the poll reports the
+    // buffer as idle, and the following `pl_buf_read` then blocks on its copy
+    // getting through all of the work submitted since.
+    if (buf->params.host_readable && !buf_p->map && !buf_p->readback_valid &&
+        !stage_readback(gpu, buf, 0, buf->params.size))
         return false;
 
     pl_d3d12_cmd_submit(gpu);

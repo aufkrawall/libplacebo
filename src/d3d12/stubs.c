@@ -32,6 +32,17 @@ pl_swapchain pl_d3d12_create_swapchain(
     pl_unreachable();
 }
 
+void pl_d3d12_swapchain_set_sync_interval(pl_swapchain sw, int sync_interval)
+{
+    pl_unreachable();
+}
+
+bool pl_d3d12_record_bufs(pl_gpu gpu,
+                          const struct pl_d3d12_record_params *params)
+{
+    pl_unreachable();
+}
+
 IDXGISwapChain3 *pl_d3d12_swapchain_unwrap(pl_swapchain sw)
 {
     pl_unreachable();

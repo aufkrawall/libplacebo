@@ -199,7 +199,7 @@ static bool compile_shader(pl_gpu gpu, struct pl_pass_t *pass,
     // Keep all resources in descriptor set 0 and preserve libplacebo's
     // binding numbers in their native HLSL register namespace. This allows a
     // compact Root Signature 1.0 with reflected CBV/SRV/UAV tables and works
-    // on Resource Binding Tier 1 hardware.
+    // on Resource Binding Tier 1 hardware (see `fill_null_descriptors`).
     for (int i = 0; i < pass->params.num_descriptors; i++) {
         const struct pl_desc *desc = &pass->params.descriptors[i];
         bool cbv, srv, uav, sampler;
@@ -667,6 +667,50 @@ error:
     return false;
 }
 
+#define D3D12_MAX_FREE_VIEW_HEAPS 64
+
+bool pl_d3d12_view_heap_acquire(pl_gpu gpu, D3D12_DESCRIPTOR_HEAP_TYPE type,
+                                UINT count, ID3D12DescriptorHeap **out)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    struct d3d12_ctx *ctx = p->ctx;
+    for (int i = p->view_heaps.num - 1; i >= 0; i--) {
+        D3D12_DESCRIPTOR_HEAP_DESC have =
+            pl_d3d12_heap_desc(p->view_heaps.elem[i]);
+        if (have.Type != type || have.NumDescriptors != count)
+            continue;
+        *out = p->view_heaps.elem[i];
+        PL_ARRAY_REMOVE_AT(p->view_heaps, i);
+        return true;
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC desc = {
+        .Type = type,
+        .NumDescriptors = count,
+    };
+    D3D12(ID3D12Device_CreateDescriptorHeap(p->dev, &desc,
+        &IID_ID3D12DescriptorHeap, (void **) out));
+    return true;
+
+error:
+    return false;
+}
+
+// These heaps are not shader visible. Descriptors are copied out of them while
+// recording (CopyDescriptors, OMSetRenderTargets, ClearRenderTargetView), and
+// the GPU never accesses them, so they can be reused without any fence.
+void pl_d3d12_view_heap_release(pl_gpu gpu, ID3D12DescriptorHeap *heap)
+{
+    if (!heap)
+        return;
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    if (p->view_heaps.num >= D3D12_MAX_FREE_VIEW_HEAPS) {
+        ID3D12DescriptorHeap_Release(heap);
+        return;
+    }
+    PL_ARRAY_APPEND(gpu, p->view_heaps, heap);
+}
+
 static void uav_barrier(ID3D12GraphicsCommandList *cmd,
                         ID3D12Resource *resource)
 {
@@ -675,6 +719,58 @@ static void uav_barrier(ID3D12GraphicsCommandList *cmd,
         .UAV = { .pResource = resource },
     };
     ID3D12GraphicsCommandList_ResourceBarrier(cmd, 1, &barrier);
+}
+
+// The register ranges are sparse: every descriptor type is indexed by the same
+// libplacebo binding number, so each range has holes where another type sits.
+// Resource Binding Tiers 1 and 2 require all descriptors of a bound table to be
+// initialized, even those the shader never references.
+static void fill_null_descriptors(struct pl_gpu_d3d12 *p,
+                                  const struct pl_pass_d3d12 *pass_p,
+                                  const struct d3d12_desc_range *resources,
+                                  const struct d3d12_desc_range *samplers,
+                                  UINT view_inc, UINT sampler_inc)
+{
+    static const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {0};
+    static const D3D12_SHADER_RESOURCE_VIEW_DESC srv = {
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        .Texture2D.MipLevels = 1,
+    };
+    static const D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
+    };
+    static const D3D12_SAMPLER_DESC sampler = {
+        .Filter = D3D12_FILTER_MIN_MAG_MIP_POINT,
+        .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        .MaxAnisotropy = 1,
+        .ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER,
+        .MaxLOD = D3D12_FLOAT32_MAX,
+    };
+
+    for (unsigned i = 0; i < pass_p->num_cbv; i++) {
+        ID3D12Device_CreateConstantBufferView(p->dev, &cbv,
+            cpu_handle(resources->heap, resources->start +
+                       pass_p->cbv_offset + i, view_inc));
+    }
+    for (unsigned i = 0; i < pass_p->num_srv; i++) {
+        ID3D12Device_CreateShaderResourceView(p->dev, NULL, &srv,
+            cpu_handle(resources->heap, resources->start +
+                       pass_p->srv_offset + i, view_inc));
+    }
+    for (unsigned i = 0; i < pass_p->num_uav; i++) {
+        ID3D12Device_CreateUnorderedAccessView(p->dev, NULL, NULL, &uav,
+            cpu_handle(resources->heap, resources->start +
+                       pass_p->uav_offset + i, view_inc));
+    }
+    for (unsigned i = 0; i < pass_p->num_sampler; i++) {
+        ID3D12Device_CreateSampler(p->dev, &sampler,
+            cpu_handle(samplers->heap, samplers->start + i, sampler_inc));
+    }
 }
 
 static bool bind_descriptors(pl_gpu gpu,
@@ -698,6 +794,10 @@ static bool bind_descriptors(pl_gpu gpu,
     ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
     if (!cmd)
         return false;
+    if (p->binding_tier < D3D12_RESOURCE_BINDING_TIER_3) {
+        fill_null_descriptors(p, pass_p, resource_range, sampler_range,
+                              view_inc, sampler_inc);
+    }
 
     for (int i = 0; i < pass->params.num_descriptors; i++) {
         const struct pl_desc *desc = &pass->params.descriptors[i];

@@ -295,6 +295,146 @@ static void num_workgroups_page_boundary_test(pl_d3d12 d3d12)
     pl_gpu_finish(gpu);
 }
 
+// Reading back a DEFAULT heap buffer needs a GPU copy. Once a poll reports the
+// buffer as idle that copy must already be done, so that the read neither
+// submits anything nor waits behind work that was submitted in the meantime.
+static void polled_readback_test(pl_d3d12 d3d12)
+{
+    pl_gpu gpu = d3d12->gpu;
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+
+    uint32_t data[64], out[64] = {0};
+    for (int i = 0; i < PL_ARRAY_SIZE(data); i++)
+        data[i] = 0x1000 + i;
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(data),
+        .host_writable = true,
+        .host_readable = true,
+        .storable = true,
+        .initial_data = data,
+    ));
+    REQUIRE(buf);
+    struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
+    REQUIRE(!pl_buf_poll(gpu, buf, UINT64_MAX));
+    REQUIRE(buf_p->readback_valid);
+
+    REQUIRE(pl_d3d12_cmd_begin(gpu));
+    pl_d3d12_cmd_submit(gpu);
+    ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
+    uint64_t last_submit = p->last_submit;
+    REQUIRE(cmd);
+    REQUIRE(pl_buf_read(gpu, buf, 0, out, sizeof(out)));
+    REQUIRE(p->last_submit == last_submit);
+    REQUIRE(pl_d3d12_cmd_begin(gpu) == cmd);
+    REQUIRE_MEMEQ(out, data, sizeof(data));
+
+    // Any later write has to invalidate the staged contents
+    for (int i = 0; i < PL_ARRAY_SIZE(data); i++)
+        data[i] = 0x2000 + i;
+    pl_buf_write(gpu, buf, 0, data, sizeof(data));
+    REQUIRE(!buf_p->readback_valid);
+    REQUIRE(pl_buf_read(gpu, buf, 0, out, sizeof(out)));
+    REQUIRE_MEMEQ(out, data, sizeof(data));
+
+    // A partial read only stages the range it needs
+    pl_buf_write(gpu, buf, 0, data, sizeof(data));
+    REQUIRE(pl_buf_read(gpu, buf, 4 * sizeof(data[0]), out, sizeof(data[0])));
+    REQUIRE(out[0] == data[4]);
+    REQUIRE(!buf_p->readback_valid);
+    REQUIRE(pl_buf_read(gpu, buf, 0, out, sizeof(out)));
+    REQUIRE_MEMEQ(out, data, sizeof(data));
+
+    pl_buf_destroy(gpu, &buf);
+    pl_gpu_finish(gpu);
+}
+
+struct reentrant_callback {
+    pl_gpu gpu;
+    pl_buf buf;
+    int calls;
+};
+
+static void reentrant_callback(void *priv)
+{
+    struct reentrant_callback *cb = priv;
+    cb->calls++;
+    pl_buf_destroy(cb->gpu, &cb->buf);
+    pl_d3d12_poll(cb->gpu);
+}
+
+// Nothing that merely observes or frees resources may submit the command list
+// that is being recorded: that would fragment the frame's work into one
+// submission per pass, and close the list underneath whoever is recording.
+static void no_implicit_submit_test(pl_d3d12 d3d12)
+{
+    pl_gpu gpu = d3d12->gpu;
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+
+    struct reentrant_callback cb = { .gpu = gpu };
+    cb.buf = pl_buf_create(gpu, pl_buf_params(
+        .size = 256, .host_writable = true, .storable = true));
+    pl_buf victim = pl_buf_create(gpu, pl_buf_params(
+        .size = 256, .host_writable = true, .storable = true));
+    pl_timer timer = pl_timer_create(gpu);
+    REQUIRE(cb.buf && victim);
+
+    REQUIRE(pl_d3d12_cmd_begin(gpu));
+    pl_d3d12_schedule_callback_pending(gpu, reentrant_callback, &cb);
+    uint64_t fence = pl_d3d12_cmd_submit(gpu);
+    while (ID3D12Fence_GetCompletedValue(p->fence) < fence)
+        Sleep(0);
+    REQUIRE(!cb.calls);
+
+    // Runs the callback above, before handing out the new list
+    ID3D12GraphicsCommandList *cmd = pl_d3d12_cmd_begin(gpu);
+    REQUIRE(cmd);
+    REQUIRE(cb.calls == 1);
+    REQUIRE(!cb.buf);
+
+    if (timer) {
+        pl_d3d12_timer_start(gpu, timer);
+        pl_d3d12_timer_end(gpu, timer);
+        REQUIRE(pl_timer_query(gpu, timer) == 0);
+    }
+    pl_buf_destroy(gpu, &victim);
+    REQUIRE(p->last_submit == fence);
+    REQUIRE(pl_d3d12_cmd_begin(gpu) == cmd);
+    pl_gpu_finish(gpu);
+    if (timer)
+        pl_timer_query(gpu, timer);
+    pl_timer_destroy(gpu, &timer);
+}
+
+// The upload pages of large transfers are recycled instead of reallocated
+static void upload_page_recycle_test(pl_d3d12 d3d12)
+{
+    pl_gpu gpu = d3d12->gpu;
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    pl_gpu_finish(gpu);
+
+    const size_t size = 6u << 20; // more than half a page
+    uint8_t *map;
+    ID3D12Resource *pages[16], *page;
+    int num_pages = 0;
+    size_t offset;
+    for (int i = 0; i < PL_ARRAY_SIZE(pages); i++) {
+        REQUIRE(pl_d3d12_cmd_begin(gpu)); // rules out rewinding the page
+        REQUIRE(pl_d3d12_stream_alloc(gpu, size, 4, &map, &page, &offset));
+        REQUIRE(offset + size <= p->upload.size);
+        memset(map, i, size);
+        pl_gpu_finish(gpu);
+
+        bool known = false;
+        for (int n = 0; n < num_pages; n++)
+            known |= pages[n] == page;
+        if (!known)
+            pages[num_pages++] = page;
+    }
+    // At most the current page plus the bounded pool of retired ones
+    REQUIRE(num_pages <= 5);
+    REQUIRE(p->upload_retired.num <= 4);
+}
+
 static void fence_interop_format(pl_d3d12 d3d12, DXGI_FORMAT resource_format,
                                  DXGI_FORMAT plane0, DXGI_FORMAT plane1)
 {
@@ -444,6 +584,9 @@ int main(void)
     streaming_upload_reuse_test(d3d12);
     num_workgroups_page_boundary_test(d3d12);
     shared_fence_event_test(d3d12);
+    polled_readback_test(d3d12);
+    no_implicit_submit_test(d3d12);
+    upload_page_recycle_test(d3d12);
     fence_interop_test(d3d12);
     array_interop_test(d3d12);
     swapchain_test(d3d12);

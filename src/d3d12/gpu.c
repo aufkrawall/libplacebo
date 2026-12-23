@@ -47,6 +47,10 @@ static uint64_t completed_fence(struct pl_gpu_d3d12 *p)
 // 2. Execute completion callbacks (allows async operations to finish)
 // 3. Recycle upload buffers (see pl_d3d12_stream_upload)
 //
+// Callbacks may destroy or create libplacebo objects, and thereby re-enter
+// this function and append to the arrays below. Entries are therefore removed
+// before they are run, and nested calls leave the callbacks to the outer one.
+//
 // The poll is non-blocking and only processes completed work.
 // It's safe to call from any thread, but typically called from the
 // render thread to avoid cross-thread synchronization overhead.
@@ -61,19 +65,24 @@ void pl_d3d12_poll(pl_gpu gpu)
             i++;
             continue;
         }
-        IUnknown_Release(item->object);
+        IUnknown *object = item->object;
         PL_ARRAY_REMOVE_AT(p->deferred, i);
+        IUnknown_Release(object);
     }
 
+    if (p->in_callback)
+        return;
+    p->in_callback = true;
     for (int i = 0; i < p->callbacks.num;) {
-        struct d3d12_callback *item = &p->callbacks.elem[i];
-        if (item->fence_value > done) {
+        struct d3d12_callback item = p->callbacks.elem[i];
+        if (item.fence_value > done) {
             i++;
             continue;
         }
-        item->callback(item->priv);
         PL_ARRAY_REMOVE_AT(p->callbacks, i);
+        item.callback(item.priv);
     }
+    p->in_callback = false;
 }
 
 // Wait for a specific fence value to complete.
@@ -227,29 +236,17 @@ uint64_t pl_d3d12_pending_fence(pl_gpu gpu)
     return p->current_cmd >= 0 ? p->next_fence + 1 : p->last_submit;
 }
 
+// Release an object once the GPU has finished everything recorded so far. This
+// never submits: objects are commonly destroyed while a pass is being recorded
+// (or from a completion callback that runs in the middle of it), and closing
+// the open command list there would pull it out from underneath the recorder.
 void pl_d3d12_defer_release(pl_gpu gpu, IUnknown *object)
 {
     if (!object)
         return;
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
-    uint64_t value = pl_d3d12_cmd_submit(gpu);
-    if (value <= completed_fence(p)) {
-        IUnknown_Release(object);
-        return;
-    }
-    PL_ARRAY_APPEND(gpu, p->deferred, ((struct d3d12_deferred) {
-        .object = object,
-        .fence_value = value,
-    }));
-}
-
-void pl_d3d12_defer_release_pending(pl_gpu gpu, IUnknown *object)
-{
-    if (!object)
-        return;
-    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     uint64_t value = pl_d3d12_pending_fence(gpu);
-    if (!value) {
+    if (value <= completed_fence(p)) {
         IUnknown_Release(object);
         return;
     }
@@ -396,9 +393,10 @@ static uint64_t d3d12_timer_query(pl_gpu gpu, pl_timer timer)
         return 0;
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
 
-    // Make an outstanding ResolveQueryData visible to the fence without
-    // waiting for it; timer queries are deliberately non-blocking.
-    pl_d3d12_cmd_submit(gpu);
+    // Never submit from here. `pl_dispatch` queries the timer after every
+    // single pass, so flushing an outstanding ResolveQueryData would turn each
+    // pass into its own ExecuteCommandLists. The result simply becomes
+    // available after whichever submission the caller makes anyway.
     int index = timer->current - timer->pending;
     if (index < 0)
         index += D3D12_TIMER_SLOTS;
@@ -431,9 +429,55 @@ static void d3d12_timer_destroy(pl_gpu gpu, pl_timer timer)
     pl_free(timer);
 }
 
-bool pl_d3d12_stream_upload(pl_gpu gpu, const void *data, size_t size,
-                            size_t align, ID3D12Resource **resource,
-                            size_t *offset)
+// Bounds on the full upload pages kept around for reuse. Large uploads (e.g.
+// software decoded frames) fill a page each, so without this every frame would
+// allocate a new one while the previous pages are still in flight.
+#define D3D12_MAX_RETIRED_UPLOADS 4
+#define D3D12_MAX_RETIRED_UPLOAD_SIZE ((size_t) 256 << 20)
+
+static void retire_upload_page(pl_gpu gpu)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    struct d3d12_stream *s = &p->upload;
+    // The page may be referenced by the still open command list
+    s->fence_value = pl_d3d12_pending_fence(gpu);
+    PL_ARRAY_APPEND(gpu, p->upload_retired, *s);
+    *s = (struct d3d12_stream) {0};
+
+    size_t total = 0;
+    for (int i = 0; i < p->upload_retired.num; i++)
+        total += p->upload_retired.elem[i].size;
+    while (p->upload_retired.num > D3D12_MAX_RETIRED_UPLOADS ||
+           (p->upload_retired.num > 1 && total > D3D12_MAX_RETIRED_UPLOAD_SIZE))
+    {
+        struct d3d12_stream old = p->upload_retired.elem[0];
+        PL_ARRAY_REMOVE_AT(p->upload_retired, 0);
+        total -= old.size;
+        ID3D12Resource_Unmap(old.resource, 0, NULL);
+        pl_d3d12_defer_release(gpu, (IUnknown *) old.resource);
+    }
+}
+
+static bool reuse_upload_page(pl_gpu gpu, size_t size)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    uint64_t done = completed_fence(p);
+    for (int i = 0; i < p->upload_retired.num; i++) {
+        struct d3d12_stream *page = &p->upload_retired.elem[i];
+        if (page->fence_value > done || page->size < size)
+            continue;
+        p->upload = *page;
+        p->upload.used = 0;
+        p->upload.fence_value = 0;
+        PL_ARRAY_REMOVE_AT(p->upload_retired, i);
+        return true;
+    }
+    return false;
+}
+
+bool pl_d3d12_stream_alloc(pl_gpu gpu, size_t size, size_t align,
+                           uint8_t **map, ID3D12Resource **resource,
+                           size_t *offset)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct d3d12_ctx *ctx = p->ctx;
@@ -466,16 +510,12 @@ bool pl_d3d12_stream_upload(pl_gpu gpu, const void *data, size_t size,
             // asynchronous allocator rollover into a CPU/GPU stall. Keep the
             // old page alive through the fence of all pending references and
             // continue recording on the same command list instead.
-            ID3D12Resource_Unmap(s->resource, 0, NULL);
-            pl_d3d12_defer_release_pending(gpu,
-                                           (IUnknown *) s->resource);
-            s->resource = NULL;
-            s->map = NULL;
-            s->size = 0;
-            s->used = 0;
-            s->fence_value = 0;
+            retire_upload_page(gpu);
         }
+        start = 0;
+    }
 
+    if (!s->resource && !reuse_upload_page(gpu, size)) {
         size_t alloc_size = 8u << 20;
         while (alloc_size < size)
             alloc_size *= 2;
@@ -495,17 +535,28 @@ bool pl_d3d12_stream_upload(pl_gpu gpu, const void *data, size_t size,
         D3D12(ID3D12Resource_Map(s->resource, 0, NULL, (void **) &s->map));
         s->size = alloc_size;
         s->used = 0;
-        start = 0;
     }
 
-    memcpy(s->map + start, data, size);
     s->used = start + size;
+    *map = s->map + start;
     *resource = s->resource;
     *offset = start;
     return true;
 
 error:
+    SAFE_RELEASE(s->resource);
     return false;
+}
+
+bool pl_d3d12_stream_upload(pl_gpu gpu, const void *data, size_t size,
+                            size_t align, ID3D12Resource **resource,
+                            size_t *offset)
+{
+    uint8_t *map;
+    if (!pl_d3d12_stream_alloc(gpu, size, align, &map, resource, offset))
+        return false;
+    memcpy(map, data, size);
+    return true;
 }
 
 static int d3d12_desc_namespace(pl_gpu gpu, enum pl_desc_type type)
@@ -597,12 +648,18 @@ static void d3d12_gpu_destroy(pl_gpu gpu)
         ID3D12Resource_Unmap(p->upload.resource, 0, NULL);
         SAFE_RELEASE(p->upload.resource);
     }
+    for (int i = 0; i < p->upload_retired.num; i++) {
+        ID3D12Resource_Unmap(p->upload_retired.elem[i].resource, 0, NULL);
+        IUnknown_Release((IUnknown *) p->upload_retired.elem[i].resource);
+    }
     for (int i = 0; i < p->cmds.num; i++) {
         SAFE_RELEASE(p->cmds.elem[i].list);
         SAFE_RELEASE(p->cmds.elem[i].alloc);
     }
     for (int i = 0; i < p->desc_pages.num; i++)
         SAFE_RELEASE(p->desc_pages.elem[i].heap);
+    for (int i = 0; i < p->view_heaps.num; i++)
+        SAFE_RELEASE(p->view_heaps.elem[i]);
     SAFE_RELEASE(p->fence);
     if (p->fence_event)
         CloseHandle(p->fence_event);

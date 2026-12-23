@@ -5,22 +5,6 @@
 
 #include "gpu.h"
 
-static bool create_heap(pl_gpu gpu, D3D12_DESCRIPTOR_HEAP_TYPE type,
-                        UINT count, ID3D12DescriptorHeap **out)
-{
-    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
-    struct d3d12_ctx *ctx = p->ctx;
-    D3D12_DESCRIPTOR_HEAP_DESC desc = {
-        .Type = type,
-        .NumDescriptors = count,
-    };
-    D3D12(ID3D12Device_CreateDescriptorHeap(p->dev, &desc,
-        &IID_ID3D12DescriptorHeap, (void **) out));
-    return true;
-error:
-    return false;
-}
-
 static pl_fmt find_dxgi_format(pl_gpu gpu, DXGI_FORMAT fmt)
 {
     for (int i = 0; i < gpu->num_formats; i++) {
@@ -40,8 +24,9 @@ static bool init_views(pl_gpu gpu, pl_tex tex)
     bool need_uav = tex->params.storable;
 
     if (need_srv || need_uav) {
-        if (!create_heap(gpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                         need_srv + need_uav, &tex_p->view_heap))
+        if (!pl_d3d12_view_heap_acquire(gpu,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                need_srv + need_uav, &tex_p->view_heap))
             return false;
     }
     UINT inc = ID3D12Device_GetDescriptorHandleIncrementSize(
@@ -144,8 +129,8 @@ static bool init_views(pl_gpu gpu, pl_tex tex)
     }
 
     if (tex->params.renderable) {
-        if (!create_heap(gpu, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1,
-                         &tex_p->rtv_heap))
+        if (!pl_d3d12_view_heap_acquire(gpu, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1,
+                                        &tex_p->rtv_heap))
             return false;
         tex_p->rtv = pl_d3d12_cpu_heap_start(tex_p->rtv_heap);
         D3D12_RENDER_TARGET_VIEW_DESC rtv = { .Format = tex_p->view_format };
@@ -232,8 +217,8 @@ void pl_d3d12_tex_destroy(pl_gpu gpu, pl_tex tex)
             }
         }
     }
-    pl_d3d12_defer_release(gpu, (IUnknown *) tex_p->view_heap);
-    pl_d3d12_defer_release(gpu, (IUnknown *) tex_p->rtv_heap);
+    pl_d3d12_view_heap_release(gpu, tex_p->view_heap);
+    pl_d3d12_view_heap_release(gpu, tex_p->rtv_heap);
     pl_d3d12_defer_release(gpu, (IUnknown *) tex_p->readback);
     pl_d3d12_defer_release(gpu, (IUnknown *) tex_p->resource);
     pl_free((void *) tex);
@@ -676,21 +661,18 @@ bool pl_d3d12_tex_upload(pl_gpu gpu,
         size_t height = PL_MAX(pl_rect_h(params->rc), 1);
         size_t depth = PL_MAX(pl_rect_d(params->rc), 1);
         size_t packed_size = footprint.Footprint.RowPitch * height * depth;
-        void *tmp = pl_alloc(NULL, packed_size);
-        memset(tmp, 0, packed_size);
+        uint8_t *map;
+        if (!pl_d3d12_stream_alloc(gpu, packed_size,
+                D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &map, &src_resource,
+                &src_offset))
+            return false;
         for (size_t z = 0; z < depth; z++) {
             for (size_t y = 0; y < height; y++) {
-                memcpy((uint8_t *) tmp + z * footprint.Footprint.RowPitch * height +
-                       y * footprint.Footprint.RowPitch,
+                memcpy(map + (z * height + y) * footprint.Footprint.RowPitch,
                        (uint8_t *) params->ptr + z * params->depth_pitch +
                        y * params->row_pitch, row_size);
             }
         }
-        bool ok = pl_d3d12_stream_upload(gpu, tmp, packed_size,
-            D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &src_resource, &src_offset);
-        pl_free(tmp);
-        if (!ok)
-            return false;
         footprint.Offset = src_offset;
     }
 
