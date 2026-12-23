@@ -27,7 +27,13 @@ struct d3d12_swapchain {
     pl_tex backbuffers[DXGI_MAX_SWAP_CHAIN_BUFFERS];
     DXGI_FORMAT format;
     DXGI_COLOR_SPACE_TYPE color_space;
-    struct pl_color_space output_csp;
+    struct pl_color_space output_csp;    // what is actually being presented
+    // The output before SetHDRMetaData() failed, if it did. Together with the
+    // two below, this keeps a configuration that DXGI rejects from being
+    // retried (and warned about) on every single frame.
+    struct pl_color_space requested_csp;
+    DXGI_FORMAT rejected_format;         // ResizeBuffers() failed
+    DXGI_COLOR_SPACE_TYPE rejected_space; // warned about, or CUSTOM if none
     bool tearing;
     bool tearing_presented;      // first DXGI_PRESENT_ALLOW_TEARING logged
     int latency;
@@ -217,6 +223,10 @@ static bool apply_color_config(pl_swapchain sw,
     DXGI_FORMAT old_format = p->format;
     DXGI_COLOR_SPACE_TYPE old_color_space = p->color_space;
     DXGI_FORMAT format = pick_format(p, hint);
+    if (initial)
+        p->rejected_space = DXGI_COLOR_SPACE_CUSTOM;
+    if (!initial && format == p->rejected_format)
+        format = p->format;
 
     // The hint arrives once per presented frame, and is the same value on
     // almost all of them. Decide the configuration first and only touch DXGI
@@ -236,20 +246,32 @@ static bool apply_color_config(pl_swapchain sw,
         color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020;
     }
 
+    const DXGI_COLOR_SPACE_TYPE wanted_space = color_space;
     if (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
         format != DXGI_FORMAT_R10G10B10A2_UNORM)
     {
-        PL_WARN(sw, "HDR10 requires an RGB10_A2 swapchain; falling back to SDR");
+        if (p->rejected_space != wanted_space)
+            PL_WARN(sw, "HDR10 requires an RGB10_A2 swapchain; falling back to SDR");
+        p->rejected_space = wanted_space;
         color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
     struct pl_color_space output = output_color_space(color_space, hint);
 
     if (!initial && format == p->format && color_space == p->color_space &&
-        pl_color_space_equal(&output, &p->output_csp))
+        pl_color_space_equal(&output, &p->requested_csp))
+        return true;
+
+    // Support can appear at any time (e.g. when HDR is enabled in Windows), so
+    // a rejected color space is probed again, but only that: nothing is set or
+    // logged while the outcome stays the same.
+    if (!initial && format == p->format && color_space == p->rejected_space &&
+        p->color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
+        !check_color_space(p, color_space))
         return true;
 
     if (!resize_buffers(sw, 0, 0, format) && format != p->format) {
         PL_WARN(sw, "Falling back to the existing D3D12 swapchain format");
+        p->rejected_format = format;
         format = p->format;
         // The color space was picked for the format that could not be
         // created; re-derive it, and let the checks below sort out a
@@ -267,12 +289,15 @@ static bool apply_color_config(pl_swapchain sw,
     if (!check_color_space(p, color_space)) {
         PL_WARN(sw, "DXGI color space %d is unavailable; falling back to SDR",
                 (int) color_space);
+        p->rejected_space = color_space;
         color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
         output = pl_color_space_srgb;
         if (!check_color_space(p, color_space)) {
             PL_ERR(sw, "DXGI exposes no usable SDR presentation color space");
             return false;
         }
+    } else if (color_space == wanted_space) {
+        p->rejected_space = DXGI_COLOR_SPACE_CUSTOM;
     }
     HRESULT hr = IDXGISwapChain3_SetColorSpace1(p->swapchain, color_space);
     if (FAILED(hr)) {
@@ -280,6 +305,7 @@ static bool apply_color_config(pl_swapchain sw,
         return false;
     }
 
+    p->requested_csp = output;
     IDXGISwapChain4 *swapchain4 = NULL;
     if (SUCCEEDED(IDXGISwapChain3_QueryInterface(p->swapchain,
             &IID_IDXGISwapChain4, (void **) &swapchain4)))
@@ -338,6 +364,7 @@ static bool sw_resize(pl_swapchain sw, int *width, int *height)
         return false;
     int w = PL_DEF(*width, (int) desc.Width);
     int h = PL_DEF(*height, (int) desc.Height);
+    p->rejected_format = DXGI_FORMAT_UNKNOWN; // give it another chance
     if (!resize_buffers(sw, w, h, p->format))
         return false;
     if (FAILED(IDXGISwapChain3_GetDesc1(p->swapchain, &desc)))
