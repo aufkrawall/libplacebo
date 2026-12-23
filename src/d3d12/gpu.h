@@ -148,6 +148,8 @@ pl_gpu pl_gpu_create_d3d12(struct d3d12_ctx *ctx,
 ID3D12GraphicsCommandList *pl_d3d12_cmd_begin(pl_gpu gpu);
 uint64_t pl_d3d12_cmd_submit(pl_gpu gpu);
 void pl_d3d12_wait_fence(pl_gpu gpu, uint64_t value);
+// Wait for at most `timeout` nanoseconds, and return whether `value` was reached.
+bool pl_d3d12_poll_fence(pl_gpu gpu, uint64_t value, uint64_t timeout);
 void pl_d3d12_poll(pl_gpu gpu);
 void pl_d3d12_defer_release(pl_gpu gpu, IUnknown *object);
 void pl_d3d12_schedule_callback(pl_gpu gpu, void (*callback)(void *), void *priv);

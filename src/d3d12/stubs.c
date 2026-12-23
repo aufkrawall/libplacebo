@@ -37,6 +37,11 @@ void pl_d3d12_swapchain_set_sync_interval(pl_swapchain sw, int sync_interval)
     pl_unreachable();
 }
 
+bool pl_d3d12_swapchain_frame_done(pl_swapchain sw, int age, uint64_t timeout)
+{
+    pl_unreachable();
+}
+
 bool pl_d3d12_record_bufs(pl_gpu gpu,
                           const struct pl_d3d12_record_params *params)
 {

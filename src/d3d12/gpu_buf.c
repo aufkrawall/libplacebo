@@ -383,7 +383,6 @@ void pl_d3d12_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset, pl_buf src,
 
 bool pl_d3d12_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
 {
-    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
     if (!buf_p->last_use)
         return false;
@@ -397,25 +396,5 @@ bool pl_d3d12_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
         return false;
 
     pl_d3d12_cmd_submit(gpu);
-    uint64_t done = ID3D12Fence_GetCompletedValue(p->fence);
-    if (done >= buf_p->last_use)
-        return false;
-    if (!timeout)
-        return true;
-    if (timeout == UINT64_MAX) {
-        pl_d3d12_wait_fence(gpu, buf_p->last_use);
-        return false;
-    }
-
-    HRESULT hr = ID3D12Fence_SetEventOnCompletion(p->fence, buf_p->last_use,
-                                                   p->fence_event);
-    if (FAILED(hr))
-        return true;
-    DWORD ms = timeout / 1000000u + !!(timeout % 1000000u);
-    WaitForSingleObject(p->fence_event, ms);
-    // `p->fence_event` is shared, so the wait may have consumed a signal from
-    // an abandoned registration. The fence value decides.
-    // Note: This is safe because we re-check the fence value after the wait,
-    // which correctly handles spurious wakeups from other fence operations.
-    return ID3D12Fence_GetCompletedValue(p->fence) < buf_p->last_use;
+    return !pl_d3d12_poll_fence(gpu, buf_p->last_use, timeout);
 }

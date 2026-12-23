@@ -36,6 +36,9 @@ struct d3d12_swapchain {
     DXGI_COLOR_SPACE_TYPE rejected_space; // warned about, or CUSTOM if none
     bool tearing;
     bool tearing_presented;      // first DXGI_PRESENT_ALLOW_TEARING logged
+    // Fence values of the last submitted frames, indexed by frame number
+    uint64_t frame_fences[DXGI_MAX_SWAP_CHAIN_BUFFERS];
+    uint64_t num_frames;
     int latency;
 };
 
@@ -449,6 +452,8 @@ static bool sw_submit_frame(pl_swapchain sw)
     // The wrapper stays cached (and held) until this backbuffer index comes
     // around again; only the "a frame is active" marker is cleared here.
     p->backbuffer = NULL;
+    p->frame_fences[p->num_frames++ % PL_ARRAY_SIZE(p->frame_fences)] =
+        pl_d3d12_cmd_submit(sw->gpu);
     return ok && !p->ctx->is_failed;
 }
 
@@ -585,10 +590,22 @@ void pl_d3d12_swapchain_set_sync_interval(pl_swapchain sw, int sync_interval)
     // swapchain may switch between synchronized and variable-refresh
     // presentation per frame; a swapchain created without ALLOW_TEARING
     // always presents synchronized regardless of the interval.
-    PL_DEBUG(sw, "Switching present mode: sync interval %d -> %d%s",
+    PL_TRACE(sw, "Switching present mode: sync interval %d -> %d%s",
            p->params.sync_interval, sync_interval,
            sync_interval == 0 && p->tearing ? " (VRR/tearing)" : "");
     p->params.sync_interval = sync_interval;
+}
+
+bool pl_d3d12_swapchain_frame_done(pl_swapchain sw, int age, uint64_t timeout)
+{
+    if (!sw || !pl_d3d12_get(sw->gpu))
+        return true;
+    struct d3d12_swapchain *p = PL_PRIV(sw);
+    if (age < 0 || age >= PL_ARRAY_SIZE(p->frame_fences) || age >= p->num_frames)
+        return true;
+    uint64_t index = p->num_frames - 1 - age;
+    uint64_t fence = p->frame_fences[index % PL_ARRAY_SIZE(p->frame_fences)];
+    return pl_d3d12_poll_fence(sw->gpu, fence, timeout);
 }
 
 IDXGISwapChain3 *pl_d3d12_swapchain_unwrap(pl_swapchain sw)

@@ -43,6 +43,34 @@ static void present_and_check_color_space(pl_swapchain sw,
     pl_swapchain_swap_buffers(sw);
 }
 
+// Hold back the queue with a fence that only the test signals, so that whether
+// a frame is finished does not depend on timing.
+static void frame_done_test(pl_d3d12 d3d12, pl_swapchain sw)
+{
+    REQUIRE(pl_d3d12_swapchain_frame_done(sw, 0, UINT64_MAX));
+    REQUIRE(pl_d3d12_swapchain_frame_done(sw, 1000, 0)); // not tracked
+    REQUIRE(pl_d3d12_swapchain_frame_done(sw, -1, 0));
+
+    ID3D12Fence *gate = NULL;
+    REQUIRE(SUCCEEDED(ID3D12Device_CreateFence(d3d12->device, 0,
+        D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **) &gate)));
+    REQUIRE(SUCCEEDED(ID3D12CommandQueue_Wait(d3d12->queue, gate, 1)));
+
+    struct pl_swapchain_frame frame;
+    REQUIRE(pl_swapchain_start_frame(sw, &frame));
+    pl_tex_clear(sw->gpu, frame.fbo, (float[4]) { 0.1f, 0.2f, 0.3f, 1.0f });
+    REQUIRE(pl_swapchain_submit_frame(sw));
+    REQUIRE(!pl_d3d12_swapchain_frame_done(sw, 0, 0));
+    REQUIRE(!pl_d3d12_swapchain_frame_done(sw, 0, 2000000));
+    REQUIRE(pl_d3d12_swapchain_frame_done(sw, 1, 0));
+
+    REQUIRE(SUCCEEDED(ID3D12Fence_Signal(gate, 1)));
+    REQUIRE(pl_d3d12_swapchain_frame_done(sw, 0, UINT64_MAX));
+    REQUIRE(pl_d3d12_swapchain_frame_done(sw, 0, 0));
+    pl_swapchain_swap_buffers(sw);
+    ID3D12Fence_Release(gate);
+}
+
 static void swapchain_test(pl_d3d12 d3d12)
 {
     HINSTANCE instance = GetModuleHandleW(NULL);
@@ -87,6 +115,7 @@ static void swapchain_test(pl_d3d12 d3d12)
         REQUIRE(pl_swapchain_submit_frame(sw));
         pl_swapchain_swap_buffers(sw);
     }
+    frame_done_test(d3d12, sw);
 
     width = 80;
     height = 48;

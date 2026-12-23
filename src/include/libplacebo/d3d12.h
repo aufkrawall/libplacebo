@@ -115,6 +115,17 @@ PL_API pl_swapchain pl_d3d12_create_swapchain(
 PL_API void pl_d3d12_swapchain_set_sync_interval(pl_swapchain sw,
                                                  int sync_interval);
 
+// Return whether the GPU has finished rendering a submitted frame, after
+// waiting for at most `timeout` nanoseconds. `age` counts back from the most
+// recently submitted frame, which is 0. Frames that were never submitted, or
+// that are older than the swapchain keeps track of, count as finished.
+//
+// DXGI flips a frame when both the present and its rendering are done. A
+// caller that paces its presents therefore only controls the time of the flip
+// if the frame is finished by then, which this function can tell.
+PL_API bool pl_d3d12_swapchain_frame_done(pl_swapchain sw, int age,
+                                          uint64_t timeout);
+
 // --- Caller-recorded compute ----------------------------------------------
 //
 // Record caller-owned D3D12 work (e.g. DirectML dispatches) into the open

@@ -143,6 +143,39 @@ void pl_d3d12_wait_fence(pl_gpu gpu, uint64_t value)
     pl_d3d12_poll(gpu);
 }
 
+bool pl_d3d12_poll_fence(pl_gpu gpu, uint64_t value, uint64_t timeout)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    if (!value || ID3D12Fence_GetCompletedValue(p->fence) >= value)
+        return true;
+    if (!timeout)
+        return false;
+    if (timeout == UINT64_MAX) {
+        pl_d3d12_wait_fence(gpu, value);
+        return true;
+    }
+
+    // `p->fence_event` is shared, so a wait may consume the signal of an
+    // abandoned registration. The fence value decides, and the wait goes on
+    // for as long as there is time left.
+    const pl_clock_t start = pl_clock_now();
+    for (;;) {
+        double left = timeout * 1e-9 - pl_clock_diff(pl_clock_now(), start);
+        if (left <= 0)
+            return false;
+        if (FAILED(ID3D12Fence_SetEventOnCompletion(p->fence, value,
+                                                    p->fence_event)))
+            return false;
+        // Rounded up, or the last fraction of a millisecond would be polled.
+        DWORD wait = WaitForSingleObject(p->fence_event,
+                                         PL_MIN(left * 1e3, 1e9) + 1);
+        if (ID3D12Fence_GetCompletedValue(p->fence) >= value)
+            return true;
+        if (wait != WAIT_OBJECT_0)
+            return false;
+    }
+}
+
 static struct d3d12_cmd *new_cmd(pl_gpu gpu)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);

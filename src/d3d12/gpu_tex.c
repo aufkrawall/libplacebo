@@ -883,31 +883,10 @@ error:
 
 bool pl_d3d12_tex_poll(pl_gpu gpu, pl_tex tex, uint64_t timeout)
 {
-    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct pl_tex_d3d12 *tex_p = PL_PRIV(tex);
     if (!tex_p->last_use)
         return false;
 
     pl_d3d12_cmd_submit(gpu);
-    if (ID3D12Fence_GetCompletedValue(p->fence) >= tex_p->last_use)
-        return false;
-    if (!timeout)
-        return true;
-    if (timeout == UINT64_MAX) {
-        pl_d3d12_wait_fence(gpu, tex_p->last_use);
-        return false;
-    }
-
-    HRESULT hr = ID3D12Fence_SetEventOnCompletion(p->fence,
-        tex_p->last_use, p->fence_event);
-    if (FAILED(hr))
-        return true;
-    DWORD ms = timeout / UINT64_C(1000000) +
-               !!(timeout % UINT64_C(1000000));
-    WaitForSingleObject(p->fence_event, ms);
-    // `p->fence_event` is shared, so the wait may have consumed a signal from
-    // an abandoned registration. The fence value decides.
-    // Note: This is safe because we re-check the fence value after the wait,
-    // which correctly handles spurious wakeups from other fence operations.
-    return ID3D12Fence_GetCompletedValue(p->fence) < tex_p->last_use;
+    return !pl_d3d12_poll_fence(gpu, tex_p->last_use, timeout);
 }
