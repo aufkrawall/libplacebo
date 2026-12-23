@@ -3412,6 +3412,65 @@ static void pl_dovi_tests(pl_gpu gpu)
 
 #endif // PL_HAVE_DOVI
 
+// Compiling a scaler can take a second, so on GPUs which cannot specialize a
+// compiled shader for a scaling ratio, the shader must not depend on the ratio:
+// resizing the output would otherwise stall at every single size.
+static void pl_polar_recompile_test(pl_gpu gpu)
+{
+    if (gpu->limits.array_size_constants)
+        return;
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 16,
+                             PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
+    if (!fmt)
+        return;
+    pl_tex src = pl_tex_create(gpu, pl_tex_params(
+        .w = 100, .h = 100, .format = fmt, .sampleable = true,
+    ));
+    REQUIRE(src);
+
+    // Output sizes that must share a shader
+    static const int groups[][6][2] = {
+        {{100, 100}, {101, 100}, {150, 150}, {200, 100}, {237, 211}, {1000, 990}},
+        {{99, 99}, {99, 100}, {90, 90}, {73, 71}, {100, 50}, {60, 60}},
+    };
+
+    for (int compute = 0; compute < 2; compute++) {
+        for (int ar = 0; ar < 2; ar++) {
+            for (int g = 0; g < PL_ARRAY_SIZE(groups); g++) {
+                char *glsl = NULL;
+                for (int n = 0; n < PL_ARRAY_SIZE(groups[g]); n++) {
+                    pl_shader_obj lut = NULL;
+                    pl_shader sh = pl_shader_alloc(gpu->log, pl_shader_params(
+                        .gpu = gpu,
+                    ));
+                    REQUIRE(pl_shader_sample_polar(sh, pl_sample_src(
+                        .tex = src,
+                        .new_w = groups[g][n][0],
+                        .new_h = groups[g][n][1],
+                    ), pl_sample_filter_params(
+                        .filter = pl_filter_ewa_lanczos,
+                        .antiring = ar ? 0.6f : 0.0f,
+                        .no_compute = !compute,
+                        .lut = &lut,
+                    )));
+                    const struct pl_shader_res *res = pl_shader_finalize(sh);
+                    REQUIRE(res);
+                    if (glsl) {
+                        REQUIRE_STREQ(glsl, res->glsl);
+                    } else {
+                        glsl = pl_strdup0(NULL, pl_str0(res->glsl));
+                    }
+                    pl_shader_free(&sh);
+                    pl_shader_obj_destroy(&lut);
+                }
+                pl_free(glsl);
+            }
+        }
+    }
+
+    pl_tex_destroy(gpu, &src);
+}
+
 void gpu_shader_tests(pl_gpu gpu)
 {
     pl_buffer_tests(gpu);
@@ -3422,6 +3481,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_dovi_tests(gpu);
 #endif
     pl_scaler_tests(gpu);
+    pl_polar_recompile_test(gpu);
     pl_early_peak_tests(gpu);
     pl_render_tests(gpu);
     pl_render_offset_tests(gpu);

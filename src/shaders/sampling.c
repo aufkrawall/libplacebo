@@ -727,15 +727,21 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
 
     // On backends without specialization constants every `sh_const` is baked
     // into the GLSL text, so the polar pass below would be recompiled on each
-    // distinct scale ratio (e.g. every resize step). Emit a single
-    // size-independent variant with runtime loop bounds instead: the compiled
-    // pass is reused for all ratios and only the filter LUT + UBO values are
-    // refreshed when the ratio changes.
+    // distinct scale ratio (e.g. every resize step). Make sure that the text does
+    // not depend on the ratio: the compiled pass is then reused for all of them,
+    // and only the filter LUT + UBO values are refreshed when the ratio changes.
+    //
+    // When upscaling, the radius does not depend on the ratio, so the samples can
+    // still be unrolled. All that changes is how many texels a work group needs,
+    // and that has an upper limit. When downscaling, the radius grows with the
+    // ratio, which requires loops with runtime bounds.
     const bool dynamic = gpu && !gpu->limits.array_size_constants;
+    const bool upscaling = rx >= 1.0f && ry >= 1.0f;
+    scale = dynamic ? sh_var_float(sh, "polar_scale", scalef, true)
+                    : sh_const_float(sh, "scale", scalef);
 
-    if (dynamic) {
+    if (dynamic && !upscaling) {
         int bound = ceil(obj->filter->radius);
-        scale = sh_var_float(sh, "polar_scale", scalef, true);
 
         // This variant samples the texture directly instead of sharing texels
         // within a work group, so what counts is how well neighbouring threads
@@ -795,8 +801,6 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
                              ar_radius_c, cmask, use_ar, scale);
         GLSL("}}\n");
     } else {
-        scale = sh_const_float(sh, "scale", scalef);
-
         int bound   = ceil(obj->filter->radius);
         int offset  = bound - 1; // padding top/left
         int padding = offset + bound; // total padding
@@ -820,7 +824,11 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
             sizew = iw = (int) ceilf(bw / rx - margin) + padding + 1;
             sizeh = ih = (int) ceilf(bh / ry - margin) + padding + 1;
 
-            if (dynamic_size) {
+            if (dynamic) {
+                // Enough for any ratio, see above
+                sizew = bw + padding + 1;
+                sizeh = bh + padding + 1;
+            } else if (dynamic_size) {
                 // Overallocate slightly to reduce recompilation overhead
                 sizew = PL_ALIGN2(sizew, 8);
                 sizeh = PL_ALIGN2(sizeh, 8);
@@ -890,7 +898,10 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
             });
 
             ident_t iw_c = sizew_c, ih_c = sizeh_c;
-            if (dynamic_size) {
+            if (dynamic) {
+                iw_c = sh_var_int(sh, "iw", iw, false);
+                ih_c = sh_var_int(sh, "ih", ih, false);
+            } else if (dynamic_size) {
                 iw_c = sh_const_int(sh, "iw", iw);
                 ih_c = sh_const_int(sh, "ih", ih);
             }
