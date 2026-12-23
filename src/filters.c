@@ -123,6 +123,53 @@ double pl_filter_sample(const struct pl_filter_config *c, double x)
     return k < 0 ? (1 - c->clamp) * k : k;
 }
 
+double pl_filter_fit_poly(const struct pl_filter_config *c,
+                          float coeffs[PL_FILTER_POLY_SIZE])
+{
+    enum { N = PL_FILTER_POLY_SIZE };
+    const double bound = pl_filter_radius_bound(c);
+
+    // Interpolate at the Chebyshev nodes, which is close to the best possible
+    // polynomial of this degree
+    double weights[N], cheb[N];
+    for (int k = 0; k < N; k++) {
+        double t = cos(M_PI * (k + 0.5) / N);
+        weights[k] = pl_filter_sample(c, bound * sqrt(0.5 * (t + 1.0)));
+    }
+    for (int j = 0; j < N; j++) {
+        double sum = 0.0;
+        for (int k = 0; k < N; k++)
+            sum += weights[k] * cos(M_PI * j * (k + 0.5) / N);
+        cheb[j] = sum * (j ? 2.0 : 1.0) / N;
+    }
+
+    // Convert to powers of t, using T[j+1] = 2t * T[j] - T[j-1]
+    double poly[N] = {0}, prev[N] = {0}, cur[N] = {1.0};
+    for (int j = 0; j < N; j++) {
+        double next[N];
+        for (int i = 0; i < N; i++) {
+            poly[i] += cheb[j] * cur[i];
+            next[i] = (i ? (j ? 2.0 : 1.0) * cur[i - 1] : 0.0) - prev[i];
+        }
+        memcpy(prev, cur, sizeof(prev));
+        memcpy(cur, next, sizeof(cur));
+    }
+    for (int i = 0; i < N; i++)
+        coeffs[i] = poly[i];
+
+    // Verify the result with the precision of the GPU
+    double err = 0.0;
+    const int steps = 512;
+    for (int k = 0; k <= steps; k++) {
+        const float x = (float) k / steps, t = 2.0f * x * x - 1.0f;
+        float w = coeffs[N - 1];
+        for (int i = N - 2; i >= 0; i--)
+            w = w * t + coeffs[i];
+        err = fmax(err, fabs(w - pl_filter_sample(c, bound * x)));
+    }
+    return err;
+}
+
 static void filter_cutoffs(const struct pl_filter_config *c, float cutoff,
                            float *out_radius, float *out_radius_zero)
 {

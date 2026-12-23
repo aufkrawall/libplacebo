@@ -1,6 +1,6 @@
 #include "utils.h"
 
-#include <libplacebo/filters.h>
+#include "filters.h"
 
 int main()
 {
@@ -58,6 +58,32 @@ int main()
                 err = fmaxf(err, fabs(interp - ref));
             }
             REQUIRE_CMP(err, <=, 1e-4, "g");
+
+            // Test the polynomial for the GPU
+            float poly[PL_FILTER_POLY_SIZE], poly2[PL_FILTER_POLY_SIZE];
+            const double poly_err = pl_filter_fit_poly(conf, poly);
+            const float bound = pl_filter_radius_bound(conf);
+            printf("- LUT error %g, polynomial error %g\n", err, poly_err);
+            err = 0.0;
+            for (float x = 0.0; x <= bound; x += 1e-3f) {
+                const double t = 2.0 * PL_SQUARE(x / bound) - 1.0;
+                double w = 0.0;
+                for (int i = PL_FILTER_POLY_SIZE - 1; i >= 0; i--)
+                    w = w * t + poly[i];
+                err = fmax(err, fabs(w - pl_filter_sample(conf, x)));
+            }
+            REQUIRE_CMP(err, <=, 1.1 * poly_err + 1e-6, "g");
+
+            // These have no kinks, and need to be fast
+            if (conf == &pl_filter_ewa_lanczos || conf == &pl_filter_ewa_lanczossharp ||
+                conf == &pl_filter_ewa_ginseng || conf == &pl_filter_ewa_hann)
+                REQUIRE_CMP(poly_err, <=, 1e-5, "g");
+
+            struct pl_filter_config wide = *conf;
+            wide.blur = PL_DEF(wide.blur, 1.0f) * 2.7f;
+            pl_filter_fit_poly(&wide, poly2);
+            for (int i = 0; i < PL_FILTER_POLY_SIZE; i++)
+                REQUIRE_FEQ(poly[i], poly2[i], 1e-4);
 
         } else {
 

@@ -19,6 +19,19 @@
 
 #include <libplacebo/filters.h>
 
+#define PL_FILTER_POLY_SIZE 12
+
+// Approximate a filter by a polynomial, for evaluation on the GPU:
+//
+//   pl_filter_sample(config, x) = sum(coeffs[i] * t^i) with
+//   t = 2 * (x / radius)^2 - 1, radius = pl_filter_radius_bound(config)
+//
+// This needs neither a square root nor a lookup table. Returns the largest error,
+// which is only small for filters without kinks. Changing `config->blur` changes
+// the radius but not the coefficients, unless the filter has a taper.
+double pl_filter_fit_poly(const struct pl_filter_config *config,
+                          float coeffs[PL_FILTER_POLY_SIZE]);
+
 static inline float pl_filter_radius_bound(const struct pl_filter_config *c)
 {
     const float r = c->radius && c->kernel->resizable ? c->radius : c->kernel->radius;
