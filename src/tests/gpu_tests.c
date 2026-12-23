@@ -1223,6 +1223,141 @@ static void render_info_cb(void *priv, const struct pl_render_info *info)
     REQUIRE(info->pass->shader->description);
 }
 
+// The histogram recorded ahead of time from the raw planes must measure the
+// same thing as the one that is part of the regular rendering pipeline.
+static void pl_early_peak_tests(pl_gpu gpu)
+{
+    pl_fmt luma_fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+    pl_fmt chroma_fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+    pl_fmt fbo_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 0, PL_FMT_CAP_RENDERABLE |
+                                 PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR |
+                                 PL_FMT_CAP_STORABLE);
+    if (!luma_fmt || !chroma_fmt || !fbo_fmt || !gpu->glsl.compute ||
+        !gpu->limits.max_ssbo_size)
+        return;
+
+    printf("- testing early HDR peak detection\n");
+    enum { SIZE = 128 };
+    uint16_t (*luma)[SIZE] = malloc(sizeof(uint16_t[SIZE][SIZE]));
+    uint16_t (*chroma)[SIZE] = malloc(sizeof(uint16_t[SIZE / 2][SIZE]));
+    pl_tex fbo = pl_tex_create(gpu, pl_tex_params(
+        .w = SIZE, .h = SIZE, .format = fbo_fmt,
+        .renderable = true, .sampleable = true, .storable = true));
+    REQUIRE(luma && chroma && fbo);
+
+    // Top half black (like letterbox bars), bottom half a constant color
+    static const float colors[][3] = {
+        {1000.0f, 1000.0f, 1000.0f}, // peak carried by luma alone
+        {1000.0f,   10.0f,   10.0f}, // max(R, G, B) far above luma
+    };
+    for (int test = 0; test < 2 * PL_ARRAY_SIZE(colors); test++) {
+        const bool limited = test & 1;
+        const float *nits = colors[test / 2];
+        struct pl_color_repr repr = {
+            .sys = PL_COLOR_SYSTEM_BT_2020_NC,
+            .levels = limited ? PL_COLOR_LEVELS_LIMITED : PL_COLOR_LEVELS_FULL,
+            .bits = { .sample_depth = 16, .color_depth = 10, .bit_shift = 6 },
+        };
+
+        struct pl_color_repr tmp = repr;
+        const float scale = pl_color_repr_normalize(&tmp);
+        pl_transform3x3 rgb2yuv = pl_color_repr_decode(&tmp, NULL);
+        pl_transform3x3_invert(&rgb2yuv);
+        float bright[3], black[3] = {0};
+        for (int c = 0; c < 3; c++)
+            bright[c] = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits[c]);
+        pl_transform3x3_apply(&rgb2yuv, bright);
+        pl_transform3x3_apply(&rgb2yuv, black);
+        for (int y = 0; y < SIZE; y++) {
+            const float *yuv = y < SIZE / 2 ? black : bright;
+            uint16_t code[3];
+            for (int c = 0; c < 3; c++)
+                code[c] = lrintf(yuv[c] / scale * 0xFFFF / 64.0f) << 6;
+            for (int x = 0; x < SIZE; x++) {
+                luma[y][x] = code[0];
+                chroma[y / 2][x] = code[1 + (x & 1)];
+            }
+        }
+
+        pl_tex luma_tex = pl_tex_create(gpu, pl_tex_params(
+            .w = SIZE, .h = SIZE, .format = luma_fmt,
+            .sampleable = true, .initial_data = luma));
+        pl_tex chroma_tex = pl_tex_create(gpu, pl_tex_params(
+            .w = SIZE / 2, .h = SIZE / 2, .format = chroma_fmt,
+            .sampleable = true, .initial_data = chroma));
+        REQUIRE(luma_tex && chroma_tex);
+        struct pl_frame image = {
+            .num_planes = 2,
+            .planes = {
+                { .texture = luma_tex, .components = 1, .component_mapping = {0} },
+                { .texture = chroma_tex, .components = 2, .component_mapping = {1, 2} },
+            },
+            .repr  = repr,
+            .color = pl_color_space_hdr10,
+            .crop  = { .x1 = SIZE, .y1 = SIZE },
+        };
+        struct pl_frame target = {
+            .num_planes = 1,
+            .planes = {{ .texture = fbo, .components = 4,
+                         .component_mapping = {0, 1, 2, 3} }},
+            .repr  = pl_color_repr_rgb,
+            .color = pl_color_space_srgb,
+            .crop  = { .x1 = SIZE, .y1 = SIZE },
+        };
+
+        struct pl_peak_detect_params peak_params = pl_peak_detect_default_params;
+        peak_params.percentile = 100.0f;
+        peak_params.allow_delayed = false;
+        struct pl_render_params params = pl_render_default_params;
+        params.peak_detect_params = &peak_params;
+        params.deband_params = NULL;
+        params.upscaler = NULL; // would ring at the chroma edge
+
+        const struct pl_frame *frames[] = { &image };
+        const uint64_t signature = 0xB001 + test;
+        const double timestamp = 0.0;
+        const struct pl_frame_mix mix = {
+            .num_frames     = 1,
+            .frames         = frames,
+            .signatures     = &signature,
+            .timestamps     = &timestamp,
+            .vsync_duration = 1.0,
+        };
+
+        struct pl_hdr_metadata hdr[2] = {0};
+        for (int early = 0; early < 2; early++) {
+            pl_renderer rr = pl_renderer_create(gpu->log, gpu);
+            if (early) {
+                REQUIRE(pl_render_image_prepare(rr, &mix, &target, &params, PL_PREPARE_PRE));
+                REQUIRE(pl_render_image_prepare(rr, &mix, &target, &params, PL_PREPARE_POST));
+            } else {
+                REQUIRE(pl_render_image(rr, &image, &target, &params));
+            }
+            pl_gpu_finish(gpu);
+            REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+            REQUIRE(pl_renderer_get_hdr_metadata(rr, &hdr[early]));
+            pl_renderer_destroy(&rr);
+        }
+
+        printf("  %s %g/%g/%g: peak %.4f PQ, avg %.4f PQ\n",
+               limited ? "limited" : "full", nits[0], nits[1], nits[2],
+               pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, hdr[1].scene_max[0]),
+               hdr[1].avg_pq_y);
+        REQUIRE_FEQ(pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, hdr[1].scene_max[0]),
+                    pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 1000.0f), 5e-3);
+        REQUIRE_FEQ(hdr[1].scene_max[0] / hdr[0].scene_max[0], 1.0f, 1e-2);
+        REQUIRE_FEQ(hdr[1].max_pq_y, hdr[0].max_pq_y, 2e-3);
+        REQUIRE_FEQ(hdr[1].avg_pq_y, hdr[0].avg_pq_y, 2e-3);
+
+        pl_tex_destroy(gpu, &luma_tex);
+        pl_tex_destroy(gpu, &chroma_tex);
+    }
+
+    pl_tex_destroy(gpu, &fbo);
+    free(luma);
+    free(chroma);
+}
+
 static void pl_render_tests(pl_gpu gpu)
 {
     pl_tex img_tex = NULL, fbo = NULL;
@@ -3275,6 +3410,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_dovi_tests(gpu);
 #endif
     pl_scaler_tests(gpu);
+    pl_early_peak_tests(gpu);
     pl_render_tests(gpu);
     pl_render_offset_tests(gpu);
     pl_render_bits_tests(gpu);

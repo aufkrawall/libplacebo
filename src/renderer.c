@@ -1678,15 +1678,37 @@ static void pass_peak_flush(struct pass_state *pass)
 
 static int frame_ref(const struct pl_frame *frame);
 
-// Record the HDR peak histogram from the raw reference plane of the next
+// The signal values, in the units of the normalized signal, that decode to
+// black and to neutral chroma.
+static void frame_neutral(const struct pl_color_repr *repr,
+                          float *luma, float *chroma)
+{
+    struct pl_color_repr normalized = *repr;
+    pl_color_repr_normalize(&normalized);
+    int bits = normalized.bits.sample_depth;
+    float out_scale = bits ? (1llu << bits) / ((1llu << bits) - 1.0f) : 1.0f;
+    *luma = 0.0f;
+    *chroma = 0.5f * out_scale;
+    if (pl_color_levels_guess(repr) == PL_COLOR_LEVELS_LIMITED)
+        *luma = 16 / 256.0f * out_scale;
+    if (!pl_color_system_is_ycbcr_like(repr->sys))
+        *chroma = *luma;
+}
+
+// Record the HDR peak histogram from the raw source planes of the next
 // frame, in a dedicated early compute dispatch. This runs while the source is
 // already acquired, before PRE's composite dispatch (or as the standalone
 // PEAK phase), so the histogram completes before the matching POST phase
 // builds its tone map. That lets the tone map use the same frame's peak (zero
-// delay) without ever blocking on a readback. The deband does not materially
-// change the luminance percentiles, and for YCbCr content sampling the luma
-// plane alone yields the same luminance as the decoded composite (the RGB->Y
-// luma coefficients sum to 1).
+// delay) without ever blocking on a readback.
+//
+// The source planes are sampled and decoded exactly like `pass_read_image`
+// does, so this measures the same values as the fused path. In particular the
+// luma plane alone is not enough: the code values still carry the limited
+// range offset (which also lifts black above the black cutoff, so letterbox
+// bars would count as picture), and the detected peak is defined on
+// max(R, G, B), which luma underestimates for saturated highlights. The deband
+// does not materially change the luminance percentiles and is skipped.
 //
 // Returns whether a histogram was actually recorded. A false result is not an
 // error: the caller leaves `rr->peak_sig` clear and the frame's POST phase
@@ -1730,14 +1752,27 @@ static bool hdr_record_peak_next(struct pass_state *pass,
     if (params->lut && params->lut_type == PL_LUT_CONVERSION)
         goto cleanup; // LUT handles tone mapping
 
-    int ref = frame_ref(image);
-    const struct pl_plane *plane = &image->planes[ref];
-    pl_tex tex = plane->texture;
-    if (!tex)
+    // These need more than the plain matrix decode below (RPU reshaping and
+    // enhancement layer composition, linear light decoding, an image LUT or
+    // ICC profile). Leave them to the fused path, which has the real pipeline.
+    if (image->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION ||
+        image->repr.sys == PL_COLOR_SYSTEM_XYZ || image->lut || image->icc)
         goto cleanup;
 
-    enum plane_type ptype = detect_plane_type(plane, &image->repr);
-    if (ptype != PLANE_LUMA && ptype != PLANE_RGB && ptype != PLANE_XYZ)
+    const int ref = frame_ref(image);
+    pl_tex tex = image->planes[ref].texture;
+    for (int i = 0; i < image->num_planes; i++) {
+        const struct pl_plane *plane = &image->planes[i];
+        // The planes are addressed by normalized coordinates, so they must
+        // all share one orientation and be sampleable with `textureLod`
+        if (!plane->texture || !plane->texture->params.sampleable ||
+            plane->texture->sampler_type != PL_SAMPLER_NORMAL ||
+            plane->flipped != image->planes[ref].flipped)
+            goto cleanup;
+    }
+
+    enum plane_type ptype = detect_plane_type(&image->planes[ref], &image->repr);
+    if (ptype != PLANE_LUMA && ptype != PLANE_RGB)
         goto cleanup;
 
     // The kernel runs on a fixed 16x16 grid. Dispatch only the groups that lie
@@ -1752,13 +1787,66 @@ static bool hdr_record_peak_next(struct pass_state *pass,
     if (groups_x < 1 || groups_y < 1)
         goto cleanup;
 
+    // Channels that no plane provides (e.g. grayscale content) read as neutral
     struct pl_color_repr repr = image->repr;
-    float scale = pl_color_repr_normalize(&repr);
+    float neutral_luma, neutral_chroma;
+    frame_neutral(&repr, &neutral_luma, &neutral_chroma);
+    const float scale = pl_color_repr_normalize(&repr);
 
     pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
-    bool ok = pl_shader_detect_peak_tex(sh, tex, scale, ptype == PLANE_LUMA,
-                                        image->color, &rr->tone_map_state,
-                                        params->peak_detect_params);
+    ident_t ref_tex = sh_desc(sh, (struct pl_shader_desc) {
+        .desc = {
+            .name   = "peak_ref",
+            .type   = PL_DESC_SAMPLED_TEX,
+        },
+        .binding.object = tex,
+    });
+
+    GLSL("// hdr_record_peak_next                                        \n"
+         "vec4 color = vec4("$", vec2("$"), 1.0);                        \n"
+         "{                                                              \n"
+         "vec4 tmp;                                                      \n"
+         "vec2 pos = (vec2(gl_GlobalInvocationID.xy) + vec2(0.5)) /      \n"
+         "           vec2(textureSize("$", 0));                          \n",
+         SH_FLOAT(neutral_luma), SH_FLOAT(neutral_chroma), ref_tex);
+
+    for (int i = 0; i < image->num_planes; i++) {
+        const struct pl_plane *plane = &image->planes[i];
+        ident_t plane_tex = ref_tex;
+        if (i != ref) {
+            // The sub-texel chroma siting offset is irrelevant for a histogram
+            bool linear = plane->texture->params.format->caps & PL_FMT_CAP_LINEAR;
+            plane_tex = sh_desc(sh, (struct pl_shader_desc) {
+                .desc = {
+                    .name   = "peak_plane",
+                    .type   = PL_DESC_SAMPLED_TEX,
+                },
+                .binding = {
+                    .object      = plane->texture,
+                    .sample_mode = linear ? PL_TEX_SAMPLE_LINEAR
+                                          : PL_TEX_SAMPLE_NEAREST,
+                },
+            });
+        }
+
+        GLSL("tmp = textureLod("$", pos, 0.0); \n", plane_tex);
+        for (int c = 0; c < plane->components; c++) {
+            int map = plane->component_mapping[c];
+            if (map >= PL_CHANNEL_R && map <= PL_CHANNEL_B)
+                GLSL("color[%d] = "$" * tmp[%d]; \n", map, SH_FLOAT(scale), c);
+        }
+    }
+
+    GLSL("} \n");
+    sh->output = PL_SHADER_SIG_COLOR;
+    pl_shader_decode_color_ex(sh, pl_color_decode_args(
+        .repr             = &repr,
+        .primaries        = image->color.primaries,
+        .color_adjustment = params->color_adjustment,
+    ));
+
+    bool ok = pl_shader_detect_peak(sh, image->color, &rr->tone_map_state,
+                                    params->peak_detect_params);
     if (!ok) {
         PL_WARN(rr, "Failed creating early HDR peak detection shader; "
                 "falling back to in-pipeline peak detection");
@@ -2363,16 +2451,8 @@ static bool pass_read_image(struct pass_state *pass)
         }
     }
 
-    // The neutral values are in the units of the normalized signal
-    struct pl_color_repr normalized = image->repr;
-    pl_color_repr_normalize(&normalized);
-    int bits = normalized.bits.sample_depth;
-    float out_scale = bits ? (1llu << bits) / ((1llu << bits) - 1.0f) : 1.0f;
-    float neutral_luma = 0.0, neutral_chroma = 0.5f * out_scale;
-    if (pl_color_levels_guess(&image->repr) == PL_COLOR_LEVELS_LIMITED)
-        neutral_luma = 16 / 256.0f * out_scale;
-    if (!pl_color_system_is_ycbcr_like(image->repr.sys))
-        neutral_chroma = neutral_luma;
+    float neutral_luma, neutral_chroma;
+    frame_neutral(&image->repr, &neutral_luma, &neutral_chroma);
 
     // Compute the sampling rc of each plane
     for (int i = 0; i < image->num_planes; i++) {

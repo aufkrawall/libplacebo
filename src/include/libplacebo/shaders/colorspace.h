@@ -269,22 +269,6 @@ PL_API bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
                                   pl_shader_obj *state,
                                   const struct pl_peak_detect_params *params);
 
-// Variant of `pl_shader_detect_peak` that samples a raw texture directly in
-// the compute kernel instead of consuming an existing color input. This is
-// intended for recording the histogram from an early (pre-deband) plane via
-// `pl_dispatch_compute`, with `scale` being the plane normalization
-// (`pl_color_repr_normalize`) and `luma` indicating a single-channel YCbCr
-// luma plane (replicated across RGB, as the luma coefficients sum to 1).
-// The shader must not already have a color input. It reads one texel per
-// invocation at `gl_GlobalInvocationID`, so it must be dispatched with a grid
-// of 16x16 groups that lies entirely inside the texture: partially covered
-// groups would sample clamped coordinates and fold duplicated edge texels
-// into the histogram.
-PL_API bool pl_shader_detect_peak_tex(pl_shader sh, pl_tex tex, float scale,
-                                      bool luma, struct pl_color_space csp,
-                                      pl_shader_obj *state,
-                                      const struct pl_peak_detect_params *params);
-
 // Try to consume the histogram recorded by the most recent
 // `pl_shader_detect_peak` call and update the smoothed peak state. This never
 // blocks: the readback is only performed once the histogram is ready, so it
@@ -293,12 +277,12 @@ PL_API bool pl_shader_detect_peak_tex(pl_shader sh, pl_tex tex, float scale,
 // finish the histogram dispatch (typically one to two frames).
 PL_API void pl_peak_detect_flush(pl_gpu gpu, pl_shader_obj state);
 
-// After dispatching the above shader, this function can be used to retrieve
-// the detected dynamic HDR metadata parameters. The other fields of
-// `metadata` are not written to. Returns whether or not any values were
-// written. If not, the values are left untouched, so this can be used to
-// safely update `pl_hdr_metadata` values in-place. This function may or may
-// not block, depending on the previous setting of `allow_delayed`.
+// After dispatching the above shader and calling `pl_peak_detect_flush`, this
+// function can be used to retrieve the detected dynamic HDR metadata
+// parameters. The other fields of `metadata` are not written to. Returns
+// whether or not any values were written. If not, the values are left
+// untouched, so this can be used to safely update `pl_hdr_metadata` values
+// in-place.
 PL_API bool pl_get_detected_hdr_metadata(const pl_shader_obj state,
                                          struct pl_hdr_metadata *metadata);
 
