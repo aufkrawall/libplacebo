@@ -737,11 +737,19 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
         int bound = ceil(obj->filter->radius);
         scale = sh_var_float(sh, "polar_scale", scalef, true);
 
-        // Determined experimentally on modern AMD and Nvidia hardware. 32 is a
-        // good tradeoff for the horizontal work group size. Apart from that,
-        // just use as many threads as possible.
-        int bw = 32, bh = sh_glsl(sh).max_group_threads / bw;
+        // This variant samples the texture directly instead of sharing texels
+        // within a work group, so what counts is how well neighbouring threads
+        // use the texture cache. Determined experimentally on an RTX 5070, with
+        // D3D11 and D3D12: large groups only pay off for the many samples of a
+        // strong downscale. Otherwise small ones are 10-20% faster, and without
+        // anti-ringing a fragment shader is faster still.
+        int bw = 16, bh = 8;
+        if (obj->filter->radius > 8.0f) {
+            bw = 32;
+            bh = sh_glsl(sh).max_group_threads / bw;
+        }
         bool is_compute = !params->no_compute && sh_glsl(sh).compute;
+        is_compute &= use_ar || bw == 32;
         if (is_compute)
             is_compute = sh_try_compute(sh, bw, bh, false, 0);
 
