@@ -4713,6 +4713,12 @@ static uint64_t frame_metadata_key(const struct pl_frame *frame, bool target,
     if (depth < 2) {
         pl_hash_merge(&key, frame_metadata_key(frame->enhancement_layer,
                                                false, depth + 1));
+    }
+
+    // Only the neighbors of the image itself are ever read. Theirs may already
+    // be gone: `pl_queue` keeps a frame alive for as long as its neighbors are
+    // needed, but not any longer than that.
+    if (!depth) {
         pl_hash_merge(&key, frame_metadata_key(frame->prev, false, depth + 1));
         pl_hash_merge(&key, frame_metadata_key(frame->next, false, depth + 1));
     }

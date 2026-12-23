@@ -2012,6 +2012,18 @@ static void pl_render_tests(pl_gpu gpu)
     while ((ret = pl_queue_update(queue, &mix, &qparams)) != PL_QUEUE_EOF) {
         REQUIRE_CMP(ret, ==, PL_QUEUE_OK, "u");
         REQUIRE(pl_render_image_mix(rr, &mix, &target, &mix_params));
+
+        // The neighbors of a neighbor may be freed already, never touch them
+        const struct pl_frame *invalid = (const struct pl_frame *) 16;
+        struct pl_frame neighbor = *mix.frames[0], cur = neighbor;
+        neighbor.prev = neighbor.next = invalid;
+        cur.prev = cur.next = &neighbor;
+        const struct pl_frame *cur_ptr = &cur;
+        struct pl_frame_mix single = mix;
+        single.num_frames = 1;
+        single.frames = &cur_ptr;
+        REQUIRE(pl_render_image_mix(rr, &single, &target, &mix_params));
+
         qparams.pts += qparams.vsync_duration;
     }
 
