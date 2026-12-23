@@ -117,16 +117,17 @@ static void swapchain_test(pl_d3d12 d3d12)
 
     pl_swapchain_destroy(&sw);
 
-    // VRR on DXGI requires a tearing-enabled swapchain. A synchronized
-    // swapchain must omit this flag even when the caller generally permits
-    // tearing, so display-resample observes a fixed VBlank clock.
+    // The flag can only be set at creation. If the caller permits tearing it is
+    // therefore present even at sync interval 1, which is what allows switching
+    // to variable refresh at runtime (see the test above). A caller that does
+    // not permit it must never get it.
     sw = pl_d3d12_create_swapchain(d3d12,
         pl_d3d12_swapchain_params(
             .window = window,
             .width = 64,
             .height = 64,
             .sync_interval = 1,
-            .allow_tearing = true));
+            .allow_tearing = false));
     REQUIRE(sw);
     IDXGISwapChain3 *vsync_dxgi = pl_d3d12_swapchain_unwrap(sw);
     REQUIRE(vsync_dxgi);

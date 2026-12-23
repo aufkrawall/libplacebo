@@ -793,6 +793,7 @@ static void pl_shader_tests(pl_gpu gpu)
         }));
 
         struct pl_hdr_metadata hdr;
+        pl_peak_detect_flush(gpu, peak_state);
         REQUIRE(pl_get_detected_hdr_metadata(peak_state, &hdr));
 
         float real_peak = 0, real_avg = 0;
@@ -808,8 +809,9 @@ static void pl_shader_tests(pl_gpu gpu)
             }
         }
         real_avg = real_avg / (FBO_W * FBO_H);
-        REQUIRE_FEQ(hdr.max_pq_y, real_peak, 1e-4);
-        REQUIRE_FEQ(hdr.avg_pq_y, real_avg,  1e-3);
+        // The reported values are quantized to 10 bits of PQ
+        REQUIRE_FEQ(hdr.max_pq_y, real_peak, 1e-4 + 0.5 / 1024);
+        REQUIRE_FEQ(hdr.avg_pq_y, real_avg,  1e-3 + 0.5 / 1024);
     }
 
     pl_dispatch_abort(dp, &sh);
@@ -1296,7 +1298,7 @@ static void pl_render_tests(pl_gpu gpu)
     prepare_image.release = prepare_release;
     const struct pl_frame *prepare_frames[] = { &prepare_image };
     const uint64_t prepare_signatures[] = { 0xA001 };
-    const float prepare_timestamps[] = { 0.0f };
+    const double prepare_timestamps[] = { 0.0f };
     struct pl_frame_mix prepare_mix = {
         .num_frames = 1,
         .frames = prepare_frames,
@@ -1375,7 +1377,7 @@ static void pl_render_tests(pl_gpu gpu)
                 .num_frames = 1,
                 .frames = cache_frames,
                 .signatures = &cache_signatures[i],
-                .timestamps = (float[]) {0},
+                .timestamps = (double[]) {0},
                 .vsync_duration = 1.0f / 60.0f,
             };
             REQUIRE(pl_render_image_mix(cache_rr, &cache_mix, &cache_target,
@@ -1584,7 +1586,7 @@ static void pl_render_tests(pl_gpu gpu)
         prepared.crop = (pl_rect2df) { .x1 = width, .y1 = height };
         const struct pl_frame *frames[] = { &prepared };
         const uint64_t signature[] = { 0xB000 + i };
-        const float timestamp[] = {0};
+        const double timestamp[] = {0};
         struct pl_frame_mix mix = {
             .num_frames = 1, .frames = frames, .signatures = signature,
             .timestamps = timestamp, .vsync_duration = 1.0f / 60.0f,
@@ -1744,7 +1746,7 @@ static void pl_render_tests(pl_gpu gpu)
         &image, &image, &image, &image, &image,
     };
     uint64_t mixer_signatures[] = { 0xF001, 0xF002, 0xF003, 0xF004, 0xF005 };
-    float mixer_timestamps[] = { -2.0f, -1.0f, 0.0f, 1.0f, 2.0f };
+    double mixer_timestamps[] = { -2.0f, -1.0f, 0.0f, 1.0f, 2.0f };
     struct pl_frame_mix filter_mix = {
         .num_frames = PL_ARRAY_SIZE(mixer_frames),
         .frames = mixer_frames,
