@@ -71,6 +71,12 @@ struct pre_slot {
 
 #define PRE_POOL_MAX 4
 #define FRAME_FBO_POOL_MAX 8
+#define FRAME_FBO_POOL_AGE 120 // in calls to `pl_render_image_mix`
+
+struct pooled_fbo {
+    pl_tex tex;
+    int age; // number of mixes since it was last in use
+};
 
 struct sampler {
     pl_shader_obj upscaler_state;
@@ -171,7 +177,7 @@ struct pl_renderer_t {
 
     // Frame cache (for frame mixing / interpolation)
     PL_ARRAY(struct cached_frame) frames;
-    PL_ARRAY(pl_tex) frame_fbos;
+    PL_ARRAY(struct pooled_fbo) frame_fbos;
 
     // For debugging / logging purposes
     int prev_dither;
@@ -381,7 +387,7 @@ static void renderer_uninit(pl_renderer rr)
     for (int i = 0; i < rr->frames.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frames.elem[i].tex);
     for (int i = 0; i < rr->frame_fbos.num; i++)
-        pl_tex_destroy(rr->gpu, &rr->frame_fbos.elem[i]);
+        pl_tex_destroy(rr->gpu, &rr->frame_fbos.elem[i].tex);
     rr->frames.num = rr->frame_fbos.num = 0;
     for (int i = 0; i < PRE_POOL_MAX; i++)
         pl_tex_destroy(rr->gpu, &rr->pre_pool[i].tex);
@@ -4547,7 +4553,7 @@ static bool frame_fbo_compatible(pl_tex tex, const struct pl_tex_params *want)
 static pl_tex frame_fbo_take(pl_renderer rr, const struct pl_tex_params *want)
 {
     for (int i = 0; i < rr->frame_fbos.num; i++) {
-        pl_tex tex = rr->frame_fbos.elem[i];
+        pl_tex tex = rr->frame_fbos.elem[i].tex;
         if (!frame_fbo_compatible(tex, want))
             continue;
 
@@ -4575,7 +4581,7 @@ static void frame_fbo_pool_add(pl_renderer rr, pl_tex *texp)
     // silently retaining the existing owner is safer than double-destroying a
     // texture if a future cache transition violates that assumption.
     for (int i = 0; i < rr->frame_fbos.num; i++) {
-        if (rr->frame_fbos.elem[i] == tex) {
+        if (rr->frame_fbos.elem[i].tex == tex) {
             // The pool already owns this texture. Drop the caller's alias so
             // removing its cache entry cannot leave two owners behind.
             *texp = NULL;
@@ -4584,12 +4590,28 @@ static void frame_fbo_pool_add(pl_renderer rr, pl_tex *texp)
     }
 
     if (rr->frame_fbos.num >= FRAME_FBO_POOL_MAX) {
-        pl_tex old = rr->frame_fbos.elem[0];
+        pl_tex old = rr->frame_fbos.elem[0].tex;
         PL_ARRAY_REMOVE_AT(rr->frame_fbos, 0);
         pl_tex_destroy(rr->gpu, &old);
     }
-    PL_ARRAY_APPEND(rr, rr->frame_fbos, tex);
+    PL_ARRAY_APPEND(rr, rr->frame_fbos, (struct pooled_fbo) { .tex = tex });
     *texp = NULL;
+}
+
+// Drop pooled textures that nothing has asked for in a while. After a resize,
+// the old size is usually never needed again, but would otherwise keep up to
+// FRAME_FBO_POOL_MAX full-size textures allocated for the rest of the session.
+static void frame_fbo_pool_expire(pl_renderer rr)
+{
+    for (int i = 0; i < rr->frame_fbos.num;) {
+        struct pooled_fbo *entry = &rr->frame_fbos.elem[i];
+        if (++entry->age <= FRAME_FBO_POOL_AGE) {
+            i++;
+            continue;
+        }
+        pl_tex_destroy(rr->gpu, &entry->tex);
+        PL_ARRAY_REMOVE_AT(rr->frame_fbos, i);
+    }
 }
 
 // Prepare a frame-cache target, taking a compatible pooled texture when the
@@ -4894,8 +4916,10 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
                 pre_acquire(rr, f->signature, pre_pool_cap(pass->params),
                             inter_pass.img.w, inter_pass.img.h,
                             inter_pass.fbofmt[inter_pass.img.comps]);
-            if (!slot)
+            if (!slot) {
+                ok = false;
                 goto error;
+            }
             pre_render_slot = slot;
             pl_tex pre = slot->tex;
 
@@ -5589,6 +5613,7 @@ retry:
             i++;
         }
     }
+    frame_fbo_pool_expire(rr);
 
     // If we got back no frames, retry with ZOH semantics
     if (!fidx) {
@@ -5804,7 +5829,7 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
     int out_w = abs(pl_rect_w(pass.dst_rect)),
         out_h = abs(pl_rect_h(pass.dst_rect));
     if (!out_w || !out_h)
-        goto fallback;
+        goto fail;
 
     if (peak_phase) {
         // Record the peak histogram for the earliest frame in the mix in an
@@ -5911,7 +5936,7 @@ bool pl_render_image_prepare(pl_renderer rr, const struct pl_frame_mix *images,
                 PL_ERR(rr, "Could not create intermediate texture for frame "
                        "mixing.. disabling!");
                 rr->errors |= PL_RENDER_ERR_FRAME_MIXING;
-                goto fallback;
+                goto fail;
             }
         }
 
