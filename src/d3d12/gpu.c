@@ -176,6 +176,12 @@ bool pl_d3d12_poll_fence(pl_gpu gpu, uint64_t value, uint64_t timeout)
     }
 }
 
+bool pl_d3d12_idle(pl_d3d12 d3d12)
+{
+    struct pl_gpu_d3d12 *p = PL_PRIV(d3d12->gpu);
+    return ID3D12Fence_GetCompletedValue(p->fence) >= p->last_submit;
+}
+
 static struct d3d12_cmd *new_cmd(pl_gpu gpu)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);

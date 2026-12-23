@@ -50,6 +50,8 @@ static void frame_done_test(pl_d3d12 d3d12, pl_swapchain sw)
     REQUIRE(pl_d3d12_swapchain_frame_done(sw, 0, UINT64_MAX));
     REQUIRE(pl_d3d12_swapchain_frame_done(sw, 1000, 0)); // not tracked
     REQUIRE(pl_d3d12_swapchain_frame_done(sw, -1, 0));
+    pl_gpu_finish(sw->gpu);
+    REQUIRE(pl_d3d12_idle(d3d12));
 
     ID3D12Fence *gate = NULL;
     REQUIRE(SUCCEEDED(ID3D12Device_CreateFence(d3d12->device, 0,
@@ -62,6 +64,7 @@ static void frame_done_test(pl_d3d12 d3d12, pl_swapchain sw)
     REQUIRE(pl_swapchain_submit_frame(sw));
     REQUIRE(!pl_d3d12_swapchain_frame_done(sw, 0, 0));
     REQUIRE(!pl_d3d12_swapchain_frame_done(sw, 0, 2000000));
+    REQUIRE(!pl_d3d12_idle(d3d12));
     REQUIRE(pl_d3d12_swapchain_frame_done(sw, 1, 0));
 
     REQUIRE(SUCCEEDED(ID3D12Fence_Signal(gate, 1)));

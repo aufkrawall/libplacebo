@@ -42,6 +42,11 @@ bool pl_d3d12_swapchain_frame_done(pl_swapchain sw, int age, uint64_t timeout)
     pl_unreachable();
 }
 
+bool pl_d3d12_idle(pl_d3d12 d3d12)
+{
+    pl_unreachable();
+}
+
 bool pl_d3d12_record_bufs(pl_gpu gpu,
                           const struct pl_d3d12_record_params *params)
 {

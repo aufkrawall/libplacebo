@@ -126,6 +126,11 @@ PL_API void pl_d3d12_swapchain_set_sync_interval(pl_swapchain sw,
 PL_API bool pl_d3d12_swapchain_frame_done(pl_swapchain sw, int age,
                                           uint64_t timeout);
 
+// Return whether the GPU has finished everything that was submitted so far, i.e.
+// whether it is waiting for more work. Does not count commands which are recorded
+// but not flushed yet.
+PL_API bool pl_d3d12_idle(pl_d3d12 d3d12);
+
 // --- Caller-recorded compute ----------------------------------------------
 //
 // Record caller-owned D3D12 work (e.g. DirectML dispatches) into the open
