@@ -16,6 +16,7 @@
  */
 
 #include <math.h>
+#include "filters.h"
 #include "shaders.h"
 
 #include <libplacebo/colorspace.h>
@@ -570,31 +571,6 @@ static void polar_sample(pl_shader sh, pl_filter filter,
         GLSL("}\n");
 }
 
-// Variant of `polar_sample` for backends without specialization constants.
-// The caller emits the loop over all offsets with runtime bounds, and the
-// radius/anti-ringing thresholds are runtime values, so the compiled pass no
-// longer depends on the current scale ratio.
-static void polar_sample_dynamic(pl_shader sh, ident_t tex, ident_t lut,
-                                 ident_t radius,
-                                 ident_t ar_radius, uint8_t comp_mask,
-                                 bool use_ar, ident_t scale)
-{
-#pragma GLSL                                                    \
-    d = length(vec2(offset) - fcoord);                          \
-    if (d < $radius) {                                          \
-        w = $lut(d * 1.0 / $radius);                            \
-        wsum += w;                                              \
-        c = textureLod($tex, base + pt * vec2(offset), 0.0);    \
-        @for (c : comp_mask)                                    \
-            color[@c] += w * c[@c];
-    if (use_ar) {
-        GLSL("if (d <= "$" ) {\n", ar_radius);
-        polar_antiring(sh, comp_mask, scale, false);
-        GLSL("}\n");
-    }
-    GLSL("}\n");
-}
-
 static void polar_antiring_normalize(pl_shader sh, pl_filter filter,
                                      ident_t tex, ident_t lut, ident_t scale,
                                      uint8_t comp_mask)
@@ -629,10 +605,16 @@ struct sh_sampler_obj {
     pl_filter filter;
     pl_shader_obj lut;
     pl_shader_obj pass2; // for pl_shader_sample_ortho
+
+    // Polynomial with the weights, for pl_shader_sample_polar
+    bool has_poly;
+    float poly[PL_FILTER_POLY_SIZE];
+    double poly_err;
 };
 
 #define SCALER_LUT_SIZE     256
 #define SCALER_LUT_CUTOFF   1e-3f
+#define SCALER_POLY_MAX_ERR 2e-5  // relative to the largest weight
 
 static void sh_sampler_uninit(pl_gpu gpu, void *ptr)
 {
@@ -650,6 +632,171 @@ static void fill_polar_lut(void *data, const struct sh_lut_params *params)
 
     pl_assert(params->width == filt->params.lut_entries && params->comps == 1);
     memcpy(data, filt->weights, params->width * sizeof(float));
+}
+
+// Weights for `polar_sample_loops`, as a function of the squared distance.
+// Returns NULL_IDENT on failure.
+static ident_t polar_weight_fn(pl_shader sh, struct sh_sampler_obj *obj, bool update)
+{
+    const struct pl_filter_config *cfg = &obj->filter->params.config;
+    ident_t weight = sh_fresh(sh, "polar_weight");
+
+    if (!obj->has_poly) {
+        obj->poly_err = pl_filter_fit_poly(cfg, obj->poly);
+        obj->has_poly = true;
+        PL_DEBUG(sh, "Fitted a polynomial to polar filter '%s' with an error of %g%s",
+                 PL_DEF(cfg->name, "custom"), obj->poly_err,
+                 obj->poly_err > SCALER_POLY_MAX_ERR ? ", using a LUT instead" : "");
+    }
+
+    if (obj->poly_err <= SCALER_POLY_MAX_ERR) {
+        // Apart from being faster than a LUT, this is also more accurate.
+        ident_t coeffs[PL_FILTER_POLY_SIZE / 4];
+        for (int i = 0; i < PL_ARRAY_SIZE(coeffs); i++) {
+            coeffs[i] = sh_var(sh, (struct pl_shader_var) {
+                .var  = pl_var_vec4("polar_poly"),
+                .data = &obj->poly[4 * i],
+            });
+        }
+
+        const float bound = pl_filter_radius_bound(cfg);
+        ident_t inv = sh_var_float(sh, "polar_inv", 2.0f / PL_SQUARE(bound), true);
+        GLSLH("float "$"(float d2) {        \n"
+              "    float t = d2 * "$" - 1.0; \n"
+              "    float w = "$".w;          \n",
+              weight, inv, coeffs[PL_ARRAY_SIZE(coeffs) - 1]);
+        for (int i = PL_FILTER_POLY_SIZE - 2; i >= 0; i--)
+            GLSLH("    w = w * t + "$".%c; \n", coeffs[i / 4], "xyzw"[i % 4]);
+        GLSLH("    return w; \n"
+              "}             \n");
+        return weight;
+    }
+
+    // Note: SH_LUT_LITERAL might be faster in some specific cases, but not by
+    // much, and it's catastrophically slow on other platforms.
+    ident_t lut = sh_lut(sh, sh_lut_params(
+        .object     = &obj->lut,
+        .lut_type   = SH_LUT_TEXTURE,
+        .var_type   = PL_VAR_FLOAT,
+        .method     = SH_LUT_LINEAR,
+        .width      = SCALER_LUT_SIZE,
+        .comps      = 1,
+        .update     = update,
+        .fill       = fill_polar_lut,
+        .priv       = obj,
+    ));
+
+    if (!lut)
+        return NULL_IDENT;
+
+    ident_t inv = sh_var_float(sh, "polar_inv", 1.0f / obj->filter->radius, true);
+    GLSLH("float "$"(float d2) {              \n"
+          "    return "$"(sqrt(d2) * "$"); \n"
+          "}                                  \n",
+          weight, lut, inv);
+    return weight;
+}
+
+// Variant for backends without specialization constants, where every constant is
+// part of the GLSL text. All that depends on the scale ratio are variables here, so
+// the compiled pass is reused for all sizes.
+//
+// Expects `base`, `pt` and `fcoord`, and writes the result to `color`.
+static void polar_sample_loops(pl_shader sh, pl_filter filter, ident_t tex,
+                               ident_t weight, ident_t scale, uint8_t comp_mask,
+                               float antiring)
+{
+    static const char *const types[] = { "float", "vec2", "vec3", "vec4" };
+    const char *type = types[__builtin_popcount(comp_mask) - 1];
+    char swiz[5] = {0};
+    for (int c = 0, n = 0; c < 4; c++) {
+        if (comp_mask & (1 << c))
+            swiz[n++] = "rgba"[c];
+    }
+
+    // Visits the texels within a given distance row by row. Other than a loop over
+    // the whole square, this does not need to test and skip any of them.
+    ident_t rows = sh_fresh(sh, "rows"), cols = sh_fresh(sh, "cols");
+    GLSLH("ivec2 "$"(float center, float radius) {                          \n"
+          "    return ivec2(ceil(center - radius), floor(center + radius)); \n"
+          "}                                                                \n"
+          "ivec2 "$"(float center, float radius2, float dy2) {              \n"
+          "    float ext = sqrt(max(radius2 - dy2, 0.0));                   \n"
+          "    return ivec2(ceil(center - ext), floor(center + ext));       \n"
+          "}                                                                \n",
+          rows, cols);
+
+#define BEGIN_TEXELS(radius)                                                    \
+    GLSL("yb = "$"(fcoord.y, "$");                                          \n" \
+         "for (int y = yb.x; y <= yb.y; y++) {                              \n" \
+         "dy2 = float(y) - fcoord.y;                                        \n" \
+         "dy2 *= dy2;                                                       \n" \
+         "xb = "$"(fcoord.x, "$" * "$", dy2);                               \n" \
+         "for (int x = xb.x; x <= xb.y; x++) {                              \n" \
+         "dx = float(x) - fcoord.x;                                         \n" \
+         "c = textureLod("$", base + pt * vec2(x, y), 0.0).%s;              \n", \
+         rows, radius, cols, radius, radius, tex, swiz)
+
+    ident_t radius = sh_var_float(sh, "polar_radius", filter->radius, true);
+    GLSL("ivec2 xb, yb;                                 \n"
+         "float dx, dy2, w, wsum = 0.0;                 \n"
+         "%s c, sum = %s(0.0);                          \n",
+         type, type);
+    BEGIN_TEXELS(radius);
+    GLSL("w = "$"(dx * dx + dy2);                       \n"
+         "wsum += w;                                    \n"
+         "sum += w * c;                                 \n"
+         "}}                                            \n"
+         "sum *= "$" / wsum;                            \n",
+         weight, scale);
+
+    if (antiring > 0) {
+        // Restrict the result to the range of the nearest texels, i.e. those in
+        // the main lobe. To avoid hard edges, this takes soft extrema that are
+        // weighted by the 32nd power of the value. Those need values in [0,1], so
+        // extend this range if required (HDR and negative RGB).
+        ident_t ar_radius = sh_var_float(sh, "polar_ar_radius",
+                                         filter->radius_zero, true);
+        GLSL("%s lo = %s(0.0), hi = %s(0.0);                \n",
+             type, type, type);
+        BEGIN_TEXELS(ar_radius);
+        GLSL("lo = min(lo, c);                              \n"
+             "hi = max(hi, c);                              \n"
+             "}}                                            \n"
+             "lo = "$" * lo;                                \n"
+             "hi = max("$" * hi, %s(1.0));                  \n"
+             "%s range = 1.0 / (hi - lo);                   \n"
+             "%s p, q, psum = %s(0.0), qsum = %s(0.0);      \n"
+             "%s pw = %s(0.0), qw = %s(0.0);                \n",
+             scale, scale, type, type,
+             type, type, type, type, type, type);
+        BEGIN_TEXELS(ar_radius);
+        GLSL("w = "$"(dx * dx + dy2);                       \n"
+             "c = ("$" * c - lo) * range;                   \n"
+             "p = %s(1.10) - c;                             \n"
+             "q = c + %s(0.10);                             \n",
+             weight, scale, type, type);
+        for (int i = 0; i < 5; i++)
+            GLSL("p *= p; q *= q; \n");
+        GLSL("p *= w;                                       \n"
+             "q *= w;                                       \n"
+             "pw += p;                                      \n"
+             "qw += q;                                      \n"
+             "psum += p * c;                                \n"
+             "qsum += q * c;                                \n"
+             "}}                                            \n"
+             "p = mix(lo, hi, psum / pw);                   \n"
+             "q = mix(lo, hi, qsum / qw);                   \n"
+             // Use the average if the two should overlap
+             "c = 0.5 * (p + q);                            \n"
+             "c = clamp(sum, min(p, c), max(q, c));         \n"
+             "sum = mix(sum, c, "$");                       \n",
+             SH_FLOAT(antiring));
+    }
+
+#undef BEGIN_TEXELS
+
+    GLSL("color.%s = sum; \n", swiz);
 }
 
 bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
@@ -682,6 +829,14 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
     cfg.blur = PL_DEF(cfg.blur, 1.0f) * inv_scale;
     bool update = !obj->filter || !pl_filter_config_eq(&obj->filter->params.config, &cfg);
     if (update) {
+        if (obj->filter) {
+            // The polynomial does not depend on how much the filter is widened,
+            // except if there is a taper
+            struct pl_filter_config prev = obj->filter->params.config;
+            prev.blur = cfg.blur;
+            obj->has_poly &= !cfg.taper && pl_filter_config_eq(&prev, &cfg);
+        }
+
         pl_filter_free(&obj->filter);
         obj->filter = pl_filter_generate(sh->log, pl_filter_params(
             .config         = cfg,
@@ -703,13 +858,45 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
          "vec2 pos = "$", pt = "$";                     \n"
          "vec2 size = vec2(textureSize("$", 0));        \n"
          "vec2 fcoord = fract(pos * size - vec2(0.5));  \n"
-         "vec2 base = pos - pt * fcoord;                \n"
-         "vec2 center = base + pt * vec2(0.5);          \n"
-         "ivec2 offset;                                 \n"
-         "float w, d, wsum = 0.0;                       \n"
-         "int idx;                                      \n"
-         "vec4 c;                                       \n",
+         "vec2 base = pos - pt * fcoord;                \n",
          pos, pt, src_tex);
+
+    // On backends without specialization constants every `sh_const` is baked
+    // into the GLSL text, so the polar pass below would be recompiled on each
+    // distinct scale ratio (e.g. every resize step). Use a variant that does not
+    // depend on the ratio instead: the compiled pass is reused for all of them.
+    // (Old versions of GLSL ES do not have loops with variable bounds)
+    pl_gpu gpu = SH_GPU(sh);
+    if (gpu && !gpu->limits.array_size_constants && sh_glsl(sh).version >= 130) {
+        // Neighboring threads need mostly the same texels, so what counts is how
+        // well they share the texture cache. Determined experimentally on an RTX
+        // 5070 with D3D11 and D3D12: a fragment shader is up to 35% faster for
+        // upscaling and small downscales, but falls behind for larger ones.
+        const int bw = 16, bh = 8;
+        if (obj->filter->radius > 7.0f && !params->no_compute && sh_glsl(sh).compute)
+            sh_try_compute(sh, bw, bh, false, 0);
+
+        ident_t weight = polar_weight_fn(sh, obj, update);
+        if (!weight) {
+            SH_FAIL(sh, "Failed initializing polar LUT!");
+            return false;
+        }
+
+        scale = sh_var_float(sh, "polar_scale", scalef, true);
+        polar_sample_loops(sh, obj->filter, src_tex, weight, scale, cmask,
+                           cfg.antiring);
+        if (!(cmask & (1 << PL_CHANNEL_A)))
+            GLSL("color.a = 1.0; \n");
+        GLSL("}\n");
+        return true;
+    }
+
+    scale = sh_const_float(sh, "scale", scalef);
+    GLSL("vec2 center = base + pt * vec2(0.5); \n"
+         "ivec2 offset;                        \n"
+         "float w, d, wsum = 0.0;              \n"
+         "int idx;                             \n"
+         "vec4 c;                              \n");
 
     bool use_ar = cfg.antiring > 0;
     if (use_ar) {
@@ -720,327 +907,242 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
             vec2 ar@c = vec2(0.0), wwsum@c = vec2(0.0);
     }
 
-    pl_gpu gpu = SH_GPU(sh);
     const int num_comps = __builtin_popcount(cmask);
     const bool dynamic_size = SH_PARAMS(sh).dynamic_constants ||
                               !gpu || !gpu->limits.array_size_constants;
 
-    // On backends without specialization constants every `sh_const` is baked
-    // into the GLSL text, so the polar pass below would be recompiled on each
-    // distinct scale ratio (e.g. every resize step). Make sure that the text does
-    // not depend on the ratio: the compiled pass is then reused for all of them,
-    // and only the filter LUT + UBO values are refreshed when the ratio changes.
-    //
-    // When upscaling, the radius does not depend on the ratio, so the samples can
-    // still be unrolled. All that changes is how many texels a work group needs,
-    // and that has an upper limit. When downscaling, the radius grows with the
-    // ratio, which requires loops with runtime bounds.
-    const bool dynamic = gpu && !gpu->limits.array_size_constants;
-    const bool upscaling = rx >= 1.0f && ry >= 1.0f;
-    scale = dynamic ? sh_var_float(sh, "polar_scale", scalef, true)
-                    : sh_const_float(sh, "scale", scalef);
+    int bound   = ceil(obj->filter->radius);
+    int offset  = bound - 1; // padding top/left
+    int padding = offset + bound; // total padding
 
-    if (dynamic && !upscaling) {
-        int bound = ceil(obj->filter->radius);
+    // Determined experimentally on modern AMD and Nvidia hardware. 32 is a
+    // good tradeoff for the horizontal work group size. Apart from that,
+    // just use as many threads as possible.
+    int bw = 32, bh = sh_glsl(sh).max_group_threads / bw;
+    int sizew, sizeh, iw, ih;
 
-        // This variant samples the texture directly instead of sharing texels
-        // within a work group, so what counts is how well neighbouring threads
-        // use the texture cache. Determined experimentally on an RTX 5070, with
-        // D3D11 and D3D12: large groups only pay off for the many samples of a
-        // strong downscale. Otherwise small ones are 10-20% faster, and without
-        // anti-ringing a fragment shader is faster still.
-        int bw = 16, bh = 8;
-        if (obj->filter->radius > 8.0f) {
-            bw = 32;
-            bh = sh_glsl(sh).max_group_threads / bw;
-        }
-        bool is_compute = !params->no_compute && sh_glsl(sh).compute;
-        is_compute &= use_ar || bw == 32;
-        if (is_compute)
-            is_compute = sh_try_compute(sh, bw, bh, false, 0);
+    // Disable compute shaders after a (hard-coded) radius of 6, since the
+    // gather kernel generally pulls ahead here.
+    bool is_compute = !params->no_compute && sh_glsl(sh).compute;
+    is_compute &= obj->filter->radius < 6.0;
 
-        // Note: SH_LUT_LITERAL might be faster in some specific cases, but not
-        // by much, and it's catastrophically slow on other platforms.
-        lut = sh_lut(sh, sh_lut_params(
-            .object     = &obj->lut,
-            .lut_type   = SH_LUT_TEXTURE,
-            .var_type   = PL_VAR_FLOAT,
-            .method     = SH_LUT_LINEAR,
-            .width      = SCALER_LUT_SIZE,
-            .comps      = 1,
-            .update     = update,
-            .fill       = fill_polar_lut,
-            .priv       = obj,
-        ));
+    while (is_compute) {
+        // We need to sample everything from base_min to base_max, so make sure
+        // we have enough room in shmem. The extra margin on the ceilf guards
+        // against floating point inaccuracy on near-integer scaling ratios.
+        const float margin = 1e-5;
+        sizew = iw = (int) ceilf(bw / rx - margin) + padding + 1;
+        sizeh = ih = (int) ceilf(bh / ry - margin) + padding + 1;
 
-        if (!lut) {
-            SH_FAIL(sh, "Failed initializing polar LUT!");
-            return false;
+        if (dynamic_size) {
+            // Overallocate slightly to reduce recompilation overhead
+            sizew = PL_ALIGN2(sizew, 8);
+            sizeh = PL_ALIGN2(sizeh, 8);
         }
 
-        float radius = obj->filter->radius;
-        float ar_radius = obj->filter->radius_zero;
-        ident_t radius_c = sh_var(sh, (struct pl_shader_var) {
-            .var = pl_var_float("polar_radius"),
-            .data = &radius,
-        });
-        ident_t ar_radius_c = sh_var(sh, (struct pl_shader_var) {
-            .var = pl_var_float("polar_ar_radius"),
-            .data = &ar_radius,
-        });
-        ident_t bound_c = sh_var(sh, (struct pl_shader_var) {
-            .var = pl_var_int("polar_bound"),
-            .data = &bound,
+        const int shmem_req = (sizew * sizeh * num_comps + 2) * sizeof(float);
+        if (shmem_req > sh_glsl(sh).max_shmem_size && bh > 1) {
+            // Try again with smaller work group size
+            bh >>= 1;
+            continue;
+        }
+
+        is_compute = sh_try_compute(sh, bw, bh, false, shmem_req);
+        break;
+    }
+
+    // Note: SH_LUT_LITERAL might be faster in some specific cases, but not by
+    // much, and it's catastrophically slow on other platforms.
+    lut = sh_lut(sh, sh_lut_params(
+        .object     = &obj->lut,
+        .lut_type   = SH_LUT_TEXTURE,
+        .var_type   = PL_VAR_FLOAT,
+        .method     = SH_LUT_LINEAR,
+        .width      = SCALER_LUT_SIZE,
+        .comps      = 1,
+        .update     = update,
+        .fill       = fill_polar_lut,
+        .priv       = obj,
+    ));
+
+    if (!lut) {
+        SH_FAIL(sh, "Failed initializing polar LUT!");
+        return false;
+    }
+
+    ident_t radius_c = sh_const_float(sh, "radius", obj->filter->radius);
+    ident_t in = sh_fresh(sh, "in");
+
+    if (is_compute) {
+
+        // Compute shader kernel
+        GLSL("uvec2 base_id = uvec2(0u); \n");
+        if (src->rect.x0 > src->rect.x1)
+            GLSL("base_id.x = gl_WorkGroupSize.x - 1u; \n");
+        if (src->rect.y0 > src->rect.y1)
+            GLSL("base_id.y = gl_WorkGroupSize.y - 1u; \n");
+
+        GLSLH("shared vec2 "$"_base; \n", in);
+        GLSL("if (gl_LocalInvocationID.xy == base_id)               \n"
+             "    "$"_base = base;                                  \n"
+             "barrier();                                            \n"
+             "ivec2 rel = ivec2(round((base - "$"_base) * size));   \n",
+             in, in);
+
+        ident_t sizew_c = sh_const(sh, (struct pl_shader_const) {
+            .type = PL_VAR_SINT,
+            .compile_time = true,
+            .name = "sizew",
+            .data = &sizew,
         });
 
-        GLSL("for (int yy = 1 - "$"; yy <= "$"; yy++) {   \n"
-             "for (int xx = 1 - "$"; xx <= "$"; xx++) {   \n"
-             "offset = ivec2(xx, yy);                     \n",
-             bound_c, bound_c, bound_c, bound_c);
-        polar_sample_dynamic(sh, src_tex, lut, radius_c,
-                             ar_radius_c, cmask, use_ar, scale);
-        GLSL("}}\n");
+        ident_t sizeh_c = sh_const(sh, (struct pl_shader_const) {
+            .type = PL_VAR_SINT,
+            .compile_time = true,
+            .name = "sizeh",
+            .data = &sizeh,
+        });
+
+        ident_t iw_c = sizew_c, ih_c = sizeh_c;
+        if (dynamic_size) {
+            iw_c = sh_const_int(sh, "iw", iw);
+            ih_c = sh_const_int(sh, "ih", ih);
+        }
+
+        // Load all relevant texels into shmem
+        GLSL("for (int y = int(gl_LocalInvocationID.y); y < "$"; y += %d) {     \n"
+             "for (int x = int(gl_LocalInvocationID.x); x < "$"; x += %d) {     \n"
+             "c = textureLod("$", "$"_base + pt * vec2(x - %d, y - %d), 0.0);   \n",
+             ih_c, bh, iw_c, bw, src_tex, in, offset, offset);
+
+        for (uint8_t comps = cmask; comps;) {
+            uint8_t c = __builtin_ctz(comps);
+            GLSLH("shared float "$"_%d["$" * "$"]; \n", in, c, sizeh_c, sizew_c);
+            GLSL(""$"_%d["$" * y + x] = c[%d]; \n", in, c, sizew_c, c);
+            comps &= ~(1 << c);
+        }
+
+        GLSL("}}                     \n"
+             "barrier();             \n");
+
+        // Dispatch the actual samples
+        for (int y = 1 - bound; y <= bound; y++) {
+            for (int x = 1 - bound; x <= bound; x++) {
+                GLSL("idx = "$" * rel.y + rel.x + "$" * %d + %d; \n",
+                     sizew_c, sizew_c, y + offset, x + offset);
+                polar_sample(sh, obj->filter, src_tex, lut, radius_c,
+                             x, y, cmask, in, use_ar, scale);
+            }
+        }
     } else {
-        int bound   = ceil(obj->filter->radius);
-        int offset  = bound - 1; // padding top/left
-        int padding = offset + bound; // total padding
-
-        // Determined experimentally on modern AMD and Nvidia hardware. 32 is a
-        // good tradeoff for the horizontal work group size. Apart from that,
-        // just use as many threads as possible.
-        int bw = 32, bh = sh_glsl(sh).max_group_threads / bw;
-        int sizew, sizeh, iw, ih;
-
-        // Disable compute shaders after a (hard-coded) radius of 6, since the
-        // gather kernel generally pulls ahead here.
-        bool is_compute = !params->no_compute && sh_glsl(sh).compute;
-        is_compute &= obj->filter->radius < 6.0;
-
-        while (is_compute) {
-            // We need to sample everything from base_min to base_max, so make sure
-            // we have enough room in shmem. The extra margin on the ceilf guards
-            // against floating point inaccuracy on near-integer scaling ratios.
-            const float margin = 1e-5;
-            sizew = iw = (int) ceilf(bw / rx - margin) + padding + 1;
-            sizeh = ih = (int) ceilf(bh / ry - margin) + padding + 1;
-
-            if (dynamic) {
-                // Enough for any ratio, see above
-                sizew = bw + padding + 1;
-                sizeh = bh + padding + 1;
-            } else if (dynamic_size) {
-                // Overallocate slightly to reduce recompilation overhead
-                sizew = PL_ALIGN2(sizew, 8);
-                sizeh = PL_ALIGN2(sizeh, 8);
-            }
-
-            const int shmem_req = (sizew * sizeh * num_comps + 2) * sizeof(float);
-            if (shmem_req > sh_glsl(sh).max_shmem_size && bh > 1) {
-                // Try again with smaller work group size
-                bh >>= 1;
-                continue;
-            }
-
-            is_compute = sh_try_compute(sh, bw, bh, false, shmem_req);
-            break;
+        // Fragment shader sampling
+        for (uint8_t comps = cmask; comps;) {
+            uint8_t c = __builtin_ctz(comps);
+            GLSL("vec4 "$"_%d; \n", in, c);
+            comps &= ~(1 << c);
         }
 
-        // Note: SH_LUT_LITERAL might be faster in some specific cases, but not by
-        // much, and it's catastrophically slow on other platforms.
-        lut = sh_lut(sh, sh_lut_params(
-            .object     = &obj->lut,
-            .lut_type   = SH_LUT_TEXTURE,
-            .var_type   = PL_VAR_FLOAT,
-            .method     = SH_LUT_LINEAR,
-            .width      = SCALER_LUT_SIZE,
-            .comps      = 1,
-            .update     = update,
-            .fill       = fill_polar_lut,
-            .priv       = obj,
-        ));
+        // For maximum efficiency, we want to use textureGather() if
+        // possible, rather than direct sampling. Since this is not
+        // always possible/sensible, we need to possibly intermix gathering
+        // with regular sampling. This requires keeping track of which
+        // pixels in the next row were already gathered by the previous
+        // row.
+        uint64_t gathered_cur = 0x0, gathered_next = 0x0;
+        const float radius2 = PL_SQUARE(obj->filter->radius);
+        const int base = bound - 1;
 
-        if (!lut) {
-            SH_FAIL(sh, "Failed initializing polar LUT!");
+        if (base + bound >= 8 * sizeof(gathered_cur)) {
+            SH_FAIL(sh, "Polar radius %f exceeds implementation capacity!",
+                    obj->filter->radius);
             return false;
         }
 
-        ident_t radius_c = sh_const_float(sh, "radius", obj->filter->radius);
-        ident_t in = sh_fresh(sh, "in");
+        for (int y = 1 - bound; y <= bound; y++) {
+            for (int x = 1 - bound; x <= bound; x++) {
+                // Skip already gathered texels
+                uint64_t bit = 1llu << (base + x);
+                if (gathered_cur & bit)
+                    continue;
 
-        if (is_compute) {
+                // Using texture gathering is only more efficient than direct
+                // sampling in the case where we expect to be able to use all
+                // four gathered texels, without having to discard any. So
+                // only do it if we suspect it will be a win rather than a
+                // loss.
+                int xx = x*x, xx1 = (x+1)*(x+1);
+                int yy = y*y, yy1 = (y+1)*(y+1);
+                bool use_gather = PL_MAX(xx, xx1) + PL_MAX(yy, yy1) < radius2;
+                use_gather &= PL_MAX(x, y) <= sh_glsl(sh).max_gather_offset;
+                use_gather &= PL_MIN(x, y) >= sh_glsl(sh).min_gather_offset;
+                use_gather &= !src->tex || src->tex->params.format->gatherable;
 
-            // Compute shader kernel
-            GLSL("uvec2 base_id = uvec2(0u); \n");
-            if (src->rect.x0 > src->rect.x1)
-                GLSL("base_id.x = gl_WorkGroupSize.x - 1u; \n");
-            if (src->rect.y0 > src->rect.y1)
-                GLSL("base_id.y = gl_WorkGroupSize.y - 1u; \n");
+                // Gathering from components other than the R channel requires
+                // support for GLSL 400, which introduces the overload of
+                // textureGather* that allows specifying the component.
+                //
+                // This is also the minimum requirement if we don't know the
+                // texture format capabilities, for the sampler2D interface
+                if (cmask != 0x1 || !src->tex)
+                    use_gather &= sh_glsl(sh).version >= 400;
 
-            GLSLH("shared vec2 "$"_base; \n", in);
-            GLSL("if (gl_LocalInvocationID.xy == base_id)               \n"
-                 "    "$"_base = base;                                  \n"
-                 "barrier();                                            \n"
-                 "ivec2 rel = ivec2(round((base - "$"_base) * size));   \n",
-                 in, in);
-
-            ident_t sizew_c = sh_const(sh, (struct pl_shader_const) {
-                .type = PL_VAR_SINT,
-                .compile_time = true,
-                .name = "sizew",
-                .data = &sizew,
-            });
-
-            ident_t sizeh_c = sh_const(sh, (struct pl_shader_const) {
-                .type = PL_VAR_SINT,
-                .compile_time = true,
-                .name = "sizeh",
-                .data = &sizeh,
-            });
-
-            ident_t iw_c = sizew_c, ih_c = sizeh_c;
-            if (dynamic) {
-                iw_c = sh_var_int(sh, "iw", iw, false);
-                ih_c = sh_var_int(sh, "ih", ih, false);
-            } else if (dynamic_size) {
-                iw_c = sh_const_int(sh, "iw", iw);
-                ih_c = sh_const_int(sh, "ih", ih);
-            }
-
-            // Load all relevant texels into shmem
-            GLSL("for (int y = int(gl_LocalInvocationID.y); y < "$"; y += %d) {     \n"
-                 "for (int x = int(gl_LocalInvocationID.x); x < "$"; x += %d) {     \n"
-                 "c = textureLod("$", "$"_base + pt * vec2(x - %d, y - %d), 0.0);   \n",
-                 ih_c, bh, iw_c, bw, src_tex, in, offset, offset);
-
-            for (uint8_t comps = cmask; comps;) {
-                uint8_t c = __builtin_ctz(comps);
-                GLSLH("shared float "$"_%d["$" * "$"]; \n", in, c, sizeh_c, sizew_c);
-                GLSL(""$"_%d["$" * y + x] = c[%d]; \n", in, c, sizew_c, c);
-                comps &= ~(1 << c);
-            }
-
-            GLSL("}}                     \n"
-                 "barrier();             \n");
-
-            // Dispatch the actual samples
-            for (int y = 1 - bound; y <= bound; y++) {
-                for (int x = 1 - bound; x <= bound; x++) {
-                    GLSL("idx = "$" * rel.y + rel.x + "$" * %d + %d; \n",
-                         sizew_c, sizew_c, y + offset, x + offset);
+                if (!use_gather) {
+                    // Switch to direct sampling instead
                     polar_sample(sh, obj->filter, src_tex, lut, radius_c,
-                                 x, y, cmask, in, use_ar, scale);
+                                 x, y, cmask, NULL_IDENT, use_ar, scale);
+                    continue;
                 }
-            }
-        } else {
-            // Fragment shader sampling
-            for (uint8_t comps = cmask; comps;) {
-                uint8_t c = __builtin_ctz(comps);
-                GLSL("vec4 "$"_%d; \n", in, c);
-                comps &= ~(1 << c);
-            }
 
-            // For maximum efficiency, we want to use textureGather() if
-            // possible, rather than direct sampling. Since this is not
-            // always possible/sensible, we need to possibly intermix gathering
-            // with regular sampling. This requires keeping track of which
-            // pixels in the next row were already gathered by the previous
-            // row.
-            uint64_t gathered_cur = 0x0, gathered_next = 0x0;
-            const float radius2 = PL_SQUARE(obj->filter->radius);
-            const int base = bound - 1;
-
-            if (base + bound >= 8 * sizeof(gathered_cur)) {
-                SH_FAIL(sh, "Polar radius %f exceeds implementation capacity!",
-                        obj->filter->radius);
-                return false;
-            }
-
-            for (int y = 1 - bound; y <= bound; y++) {
-                for (int x = 1 - bound; x <= bound; x++) {
-                    // Skip already gathered texels
-                    uint64_t bit = 1llu << (base + x);
-                    if (gathered_cur & bit)
-                        continue;
-
-                    // Using texture gathering is only more efficient than direct
-                    // sampling in the case where we expect to be able to use all
-                    // four gathered texels, without having to discard any. So
-                    // only do it if we suspect it will be a win rather than a
-                    // loss.
-                    int xx = x*x, xx1 = (x+1)*(x+1);
-                    int yy = y*y, yy1 = (y+1)*(y+1);
-                    bool use_gather = PL_MAX(xx, xx1) + PL_MAX(yy, yy1) < radius2;
-                    use_gather &= PL_MAX(x, y) <= sh_glsl(sh).max_gather_offset;
-                    use_gather &= PL_MIN(x, y) >= sh_glsl(sh).min_gather_offset;
-                    use_gather &= !src->tex || src->tex->params.format->gatherable;
-
-                    // Gathering from components other than the R channel requires
-                    // support for GLSL 400, which introduces the overload of
-                    // textureGather* that allows specifying the component.
-                    //
-                    // This is also the minimum requirement if we don't know the
-                    // texture format capabilities, for the sampler2D interface
-                    if (cmask != 0x1 || !src->tex)
-                        use_gather &= sh_glsl(sh).version >= 400;
-
-                    if (!use_gather) {
-                        // Switch to direct sampling instead
-                        polar_sample(sh, obj->filter, src_tex, lut, radius_c,
-                                     x, y, cmask, NULL_IDENT, use_ar, scale);
-                        continue;
-                    }
-
-                    // Gather the four surrounding texels simultaneously
-                    for (uint8_t comps = cmask; comps;) {
-                        uint8_t c = __builtin_ctz(comps);
-                        if (x || y) {
-                            if (c) {
-                                GLSL($"_%d = textureGatherOffset("$", "
-                                     "center, ivec2(%d, %d), %d); \n",
-                                     in, c, src_tex, x, y, c);
-                            } else {
-                                GLSL($"_0 = textureGatherOffset("$", "
-                                     "center, ivec2(%d, %d)); \n",
-                                     in, src_tex, x, y);
-                            }
+                // Gather the four surrounding texels simultaneously
+                for (uint8_t comps = cmask; comps;) {
+                    uint8_t c = __builtin_ctz(comps);
+                    if (x || y) {
+                        if (c) {
+                            GLSL($"_%d = textureGatherOffset("$", "
+                                 "center, ivec2(%d, %d), %d); \n",
+                                 in, c, src_tex, x, y, c);
                         } else {
-                            if (c) {
-                                GLSL($"_%d = textureGather("$", center, %d); \n",
-                                     in, c, src_tex, c);
-                            } else {
-                                GLSL($"_0 = textureGather("$", center); \n",
-                                     in, src_tex);
-                            }
+                            GLSL($"_0 = textureGatherOffset("$", "
+                                 "center, ivec2(%d, %d)); \n",
+                                 in, src_tex, x, y);
                         }
-                        comps &= ~(1 << c);
+                    } else {
+                        if (c) {
+                            GLSL($"_%d = textureGather("$", center, %d); \n",
+                                 in, c, src_tex, c);
+                        } else {
+                            GLSL($"_0 = textureGather("$", center); \n",
+                                 in, src_tex);
+                        }
                     }
-
-                    // Mix in all of the points with their weights
-                    for (int p = 0; p < 4; p++) {
-                        // The four texels are gathered counterclockwise starting
-                        // from the bottom left
-                        static const int xo[4] = {0, 1, 1, 0};
-                        static const int yo[4] = {1, 1, 0, 0};
-                        if (x+xo[p] > bound || y+yo[p] > bound)
-                            continue; // next subpixel
-
-                        if (!yo[p] && (gathered_cur & (bit << xo[p])))
-                            continue; // already sampled
-
-                        GLSL("idx = %d;\n", p);
-                        polar_sample(sh, obj->filter, src_tex, lut, radius_c,
-                                     x+xo[p], y+yo[p], cmask, in, use_ar, scale);
-                    }
-
-                    // Mark the other next row's pixels as already gathered
-                    gathered_next |= bit | (bit << 1);
-                    x++; // skip adjacent pixel
+                    comps &= ~(1 << c);
                 }
 
-                // Prepare for new row
-                gathered_cur = gathered_next;
-                gathered_next = 0;
+                // Mix in all of the points with their weights
+                for (int p = 0; p < 4; p++) {
+                    // The four texels are gathered counterclockwise starting
+                    // from the bottom left
+                    static const int xo[4] = {0, 1, 1, 0};
+                    static const int yo[4] = {1, 1, 0, 0};
+                    if (x+xo[p] > bound || y+yo[p] > bound)
+                        continue; // next subpixel
+
+                    if (!yo[p] && (gathered_cur & (bit << xo[p])))
+                        continue; // already sampled
+
+                    GLSL("idx = %d;\n", p);
+                    polar_sample(sh, obj->filter, src_tex, lut, radius_c,
+                                 x+xo[p], y+yo[p], cmask, in, use_ar, scale);
+                }
+
+                // Mark the other next row's pixels as already gathered
+                gathered_next |= bit | (bit << 1);
+                x++; // skip adjacent pixel
             }
+
+            // Prepare for new row
+            gathered_cur = gathered_next;
+            gathered_next = 0;
         }
     }
 

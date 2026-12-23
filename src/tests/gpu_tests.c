@@ -3428,10 +3428,10 @@ static void pl_polar_recompile_test(pl_gpu gpu)
     ));
     REQUIRE(src);
 
-    // Output sizes that must share a shader
+    // Output sizes that must share a shader. (Large downscales use compute shaders)
     static const int groups[][6][2] = {
-        {{100, 100}, {101, 100}, {150, 150}, {200, 100}, {237, 211}, {1000, 990}},
-        {{99, 99}, {99, 100}, {90, 90}, {73, 71}, {100, 50}, {60, 60}},
+        {{100, 100}, {101, 100}, {237, 211}, {1000, 990}, {99, 73}, {50, 50}},
+        {{44, 44}, {40, 100}, {33, 33}, {30, 20}, {25, 25}, {21, 21}},
     };
 
     for (int compute = 0; compute < 2; compute++) {
@@ -3471,6 +3471,187 @@ static void pl_polar_recompile_test(pl_gpu gpu)
     pl_tex_destroy(gpu, &src);
 }
 
+struct polar_ref {
+    const float *src;       // RGBA
+    int size, new_size;
+    pl_filter filter;
+    float antiring;
+};
+
+// What a polar scaler should return, for one component
+static double polar_reference(const struct polar_ref *ref, int x, int y, int comp)
+{
+    const double ratio = (double) ref->size / ref->new_size;
+    const double px = (x + 0.5) * ratio - 0.5, py = (y + 0.5) * ratio - 0.5;
+    const double radius = ref->filter->radius, ar_radius = ref->filter->radius_zero;
+    const int x0 = floor(px - radius), x1 = ceil(px + radius);
+    const int y0 = floor(py - radius), y1 = ceil(py + radius);
+    double sum = 0.0, wsum = 0.0, lo = 0.0, hi = 1.0;
+    double p = 0.0, q = 0.0, pw = 0.0, qw = 0.0;
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (int j = y0; j <= y1; j++) {
+            for (int i = x0; i <= x1; i++) {
+                const double d = hypot(i - px, j - py);
+                if (d >= radius)
+                    continue;
+                const double w = pl_filter_sample(&ref->filter->params.config, d);
+                const int idx = PL_CLAMP(j, 0, ref->size - 1) * ref->size +
+                                PL_CLAMP(i, 0, ref->size - 1);
+                const double c = ref->src[4 * idx + comp];
+                if (!pass) {
+                    sum += w * c;
+                    wsum += w;
+                    if (d <= ar_radius) {
+                        lo = fmin(lo, c);
+                        hi = fmax(hi, c);
+                    }
+                } else if (d <= ar_radius) {
+                    const double n = (c - lo) / (hi - lo);
+                    const double wp = w * pow(1.1 - n, 32), wq = w * pow(n + 0.1, 32);
+                    p += wp * n;
+                    q += wq * n;
+                    pw += wp;
+                    qw += wq;
+                }
+            }
+        }
+    }
+
+    const double res = sum / wsum;
+    p = lo + (hi - lo) * p / pw;
+    q = lo + (hi - lo) * q / qw;
+    const double clamped = p > q ? (p + q) / 2 : PL_CLAMP(res, p, q);
+    return PL_MIX(res, clamped, ref->antiring);
+}
+
+static void pl_polar_accuracy_test(pl_gpu gpu)
+{
+    enum { SIZE = 40, MAX_SIZE = 56 };
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE |
+                             PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+    if (!fmt)
+        return;
+
+    float *src = malloc(SIZE * SIZE * 4 * sizeof(float));
+    float *dst = malloc(MAX_SIZE * MAX_SIZE * 4 * sizeof(float));
+    REQUIRE(src && dst);
+    pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
+    REQUIRE(dp);
+
+    static const struct { const char *name; float min, max; } ranges[] = {
+        { "SDR", 0.0f, 1.0f },
+        { "HDR", -0.3f, 8.0f },
+    };
+
+    // The first filter can be approximated by a polynomial, the second can't
+    const struct pl_filter_config *const filters[] = {
+        &pl_filter_ewa_lanczos, &pl_filter_ewa_robidoux,
+    };
+
+    // The last ones use compute shaders if possible
+    static const int sizes[] = { MAX_SIZE, SIZE, 29, 20, 16, 11 };
+
+    for (int r = 0; r < PL_ARRAY_SIZE(ranges); r++) {
+        // Blocks with hard edges, because only those cause ringing
+        for (int y = 0; y < SIZE; y++) {
+            for (int x = 0; x < SIZE; x++) {
+                for (int c = 0; c < 4; c++) {
+                    const int block = (x / 7) * (3 + c) + (y / 5) * (5 + 2 * c);
+                    const float v = 0.9f * (block % 3 / 2.0f) + 0.1f * RANDOM;
+                    src[4 * (y * SIZE + x) + c] = PL_MIX(ranges[r].min, ranges[r].max, v);
+                }
+            }
+        }
+
+        pl_tex src_tex = pl_tex_create(gpu, pl_tex_params(
+            .w = SIZE, .h = SIZE, .format = fmt, .sampleable = true,
+            .initial_data = src,
+        ));
+        REQUIRE(src_tex);
+
+        for (int f = 0; f < PL_ARRAY_SIZE(filters); f++) {
+            pl_shader_obj lut = NULL;
+            for (int n = 0; n < 2 * PL_ARRAY_SIZE(sizes); n++) {
+                const bool compute = n & 1;
+                const int size = sizes[n / 2];
+                if (compute && !(fmt->caps & PL_FMT_CAP_STORABLE))
+                    continue;
+                pl_tex dst_tex = pl_tex_create(gpu, pl_tex_params(
+                    .w = size, .h = size, .format = fmt, .renderable = true,
+                    .storable = compute, .host_readable = true,
+                ));
+                REQUIRE(dst_tex);
+
+                struct pl_filter_config cfg = *filters[f];
+                cfg.blur = PL_DEF(cfg.blur, 1.0f) * PL_MAX((float) SIZE / size, 1.0f);
+                struct polar_ref ref = {
+                    .src = src,
+                    .size = SIZE,
+                    .new_size = size,
+                    .filter = pl_filter_generate(gpu->log, pl_filter_params(
+                        .config = cfg,
+                        .lut_entries = 256,
+                        .cutoff = 1e-3f,
+                    )),
+                };
+                REQUIRE(ref.filter);
+
+                double err[2] = {0}, ar_effect = 0;
+                for (int ar = 0; ar < 2; ar++) {
+                    ref.antiring = ar ? 0.8f : 0.0f;
+                    pl_shader sh = pl_dispatch_begin(dp);
+                    REQUIRE(pl_shader_sample_polar(sh, pl_sample_src(
+                        .tex = src_tex, .new_w = size, .new_h = size,
+                    ), pl_sample_filter_params(
+                        .filter = *filters[f],
+                        .antiring = ref.antiring,
+                        .no_compute = !compute,
+                        .lut = &lut,
+                    )));
+                    REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(
+                        .shader = &sh,
+                        .target = dst_tex,
+                    )));
+                    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+                        .tex = dst_tex,
+                        .ptr = dst,
+                    )));
+                    for (int i = 0; i < size * size * 4; i++) {
+                        const double res = polar_reference(&ref, i / 4 % size,
+                                                           i / 4 / size, i % 4);
+                        err[ar] = fmax(err[ar], fabs(dst[i] - res));
+                        if (ar) {
+                            ref.antiring = 0.0f;
+                            const double ringing = polar_reference(&ref, i / 4 % size,
+                                                                   i / 4 / size, i % 4);
+                            ref.antiring = 0.8f;
+                            ar_effect = fmax(ar_effect, fabs(res - ringing));
+                        }
+                    }
+                }
+
+                const double range = ranges[r].max - ranges[r].min;
+                printf("- %s %s %d -> %d %s: error %g, with anti-ringing %g "
+                       "(which changes up to %g)\n",
+                       filters[f]->name, ranges[r].name, SIZE, size,
+                       compute ? "compute" : "raster", err[0], err[1], ar_effect);
+                REQUIRE_CMP(err[0] / range, <=, 2e-4, "g");
+                REQUIRE_CMP(err[1] / range, <=, 2e-4, "g");
+                REQUIRE_CMP(ar_effect / range, >=, 5e-3, "g");
+                pl_filter_free(&ref.filter);
+                pl_tex_destroy(gpu, &dst_tex);
+            }
+            pl_shader_obj_destroy(&lut);
+        }
+        pl_tex_destroy(gpu, &src_tex);
+    }
+
+    pl_dispatch_destroy(&dp);
+    free(src);
+    free(dst);
+}
+
 void gpu_shader_tests(pl_gpu gpu)
 {
     pl_buffer_tests(gpu);
@@ -3482,6 +3663,7 @@ void gpu_shader_tests(pl_gpu gpu)
 #endif
     pl_scaler_tests(gpu);
     pl_polar_recompile_test(gpu);
+    pl_polar_accuracy_test(gpu);
     pl_early_peak_tests(gpu);
     pl_render_tests(gpu);
     pl_render_offset_tests(gpu);
