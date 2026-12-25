@@ -812,6 +812,88 @@ static void pl_shader_tests(pl_gpu gpu)
         // The reported values are quantized to 10 bits of PQ
         REQUIRE_FEQ(hdr.max_pq_y, real_peak, 1e-4 + 0.5 / 1024);
         REQUIRE_FEQ(hdr.avg_pq_y, real_avg,  1e-3 + 0.5 / 1024);
+        // scene_avg and scene_max must also be quantized on the 1/1024 PQ grid
+        float q_scene_avg = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, hdr.scene_avg);
+        float q_scene_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, hdr.scene_max[0]);
+        REQUIRE_FEQ(q_scene_avg * 1024.0f, roundf(q_scene_avg * 1024.0f), 1e-2);
+        REQUIRE_FEQ(q_scene_max * 1024.0f, roundf(q_scene_max * 1024.0f), 1e-2);
+
+        // Verify vanilla upstream smoothstep hysteresis when fork-only
+        // rate-limit and spatial-cut parameters are zero: a jump between
+        // scene_threshold_low and scene_threshold_high must respond faster
+        // than a single smoothing_period=100 IIR step (not blocked by a
+        // dead zone).
+        pl_shader_obj_destroy(&peak_state);
+        struct pl_peak_detect_params van_params = {
+            .smoothing_period = 100.0f,
+            .scene_threshold_low = 1.0f,
+            .scene_threshold_high = 3.0f,
+            .minimum_peak = 0.01f,
+        };
+        float dim_px[FBO_W * FBO_H * 4];
+        float hi_px[FBO_W * FBO_H * 4];
+        for (int n = 0; n < FBO_W * FBO_H; n++) {
+            dim_px[n * 4 + 0] = dim_px[n * 4 + 1] = dim_px[n * 4 + 2] = 0.25f;
+            dim_px[n * 4 + 3] = 1.0f;
+            hi_px[n * 4 + 0] = hi_px[n * 4 + 1] = hi_px[n * 4 + 2] = 0.40f;
+            hi_px[n * 4 + 3] = 1.0f;
+        }
+        pl_tex tmp_src = pl_tex_create(gpu, pl_tex_params(
+            .w = FBO_W, .h = FBO_H, .format = src->params.format,
+            .sampleable = true, .host_writable = true));
+        REQUIRE(tmp_src);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(.tex = tmp_src, .ptr = dim_px)));
+
+        sh = pl_dispatch_begin(dp);
+        pl_shader_sample_nearest(sh, pl_sample_src(.tex = tmp_src));
+        REQUIRE(pl_shader_detect_peak(sh, pl_color_space_hdr10, &peak_state, &van_params));
+        REQUIRE(pl_dispatch_compute(dp, &(struct pl_dispatch_compute_params) {
+            .shader = &sh, .width = FBO_W, .height = FBO_H,
+        }));
+        pl_peak_detect_flush(gpu, peak_state);
+        struct pl_hdr_metadata hdr1 = {0};
+        REQUIRE(pl_get_detected_hdr_metadata(peak_state, &hdr1));
+
+        // Second frame: +0.15 PQ jump (15 dB >> thresh_high=0.03 PQ) must
+        // snap via upstream smoothstep hysteresis even with smoothing_period=100.
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(.tex = tmp_src, .ptr = hi_px)));
+        sh = pl_dispatch_begin(dp);
+        pl_shader_sample_nearest(sh, pl_sample_src(.tex = tmp_src));
+        REQUIRE(pl_shader_detect_peak(sh, pl_color_space_hdr10, &peak_state, &van_params));
+        REQUIRE(pl_dispatch_compute(dp, &(struct pl_dispatch_compute_params) {
+            .shader = &sh, .width = FBO_W, .height = FBO_H,
+        }));
+        pl_peak_detect_flush(gpu, peak_state);
+        pl_gpu_finish(gpu);
+        struct pl_hdr_metadata hdr2 = {0};
+        REQUIRE(pl_get_detected_hdr_metadata(peak_state, &hdr2));
+        REQUIRE_FEQ(hdr2.avg_pq_y, 0.40f, 1e-2);
+
+        // Pipelined multi-frame peak detection: recording frame N+1 while
+        // frame N's flushed buffer is still in flight must keep both buffers
+        // in the pending FIFO instead of dropping frame N's histogram.
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(.tex = tmp_src, .ptr = dim_px)));
+        sh = pl_dispatch_begin(dp);
+        pl_shader_sample_nearest(sh, pl_sample_src(.tex = tmp_src));
+        REQUIRE(pl_shader_detect_peak(sh, pl_color_space_hdr10, &peak_state, &van_params));
+        REQUIRE(pl_dispatch_compute(dp, &(struct pl_dispatch_compute_params) {
+            .shader = &sh, .width = FBO_W, .height = FBO_H,
+        }));
+        pl_peak_detect_flush(gpu, peak_state);
+
+        // Immediately record and dispatch another frame before finishing the first
+        sh = pl_dispatch_begin(dp);
+        pl_shader_sample_nearest(sh, pl_sample_src(.tex = tmp_src));
+        REQUIRE(pl_shader_detect_peak(sh, pl_color_space_hdr10, &peak_state, &van_params));
+        REQUIRE(pl_dispatch_compute(dp, &(struct pl_dispatch_compute_params) {
+            .shader = &sh, .width = FBO_W, .height = FBO_H,
+        }));
+        pl_peak_detect_flush(gpu, peak_state);
+        pl_gpu_finish(gpu);
+        struct pl_hdr_metadata hdr3 = {0};
+        REQUIRE(pl_get_detected_hdr_metadata(peak_state, &hdr3));
+        REQUIRE_FEQ(hdr3.avg_pq_y, 0.25f, 1e-2);
+        pl_tex_destroy(gpu, &tmp_src);
     }
 
     pl_dispatch_abort(dp, &sh);
@@ -1637,6 +1719,62 @@ static void pl_render_tests(pl_gpu gpu)
         pl_renderer_destroy(&cache_rr);
         for (int i = 0; i < PL_ARRAY_SIZE(cache_targets); i++)
             pl_tex_destroy(gpu, &cache_targets[i]);
+    }
+
+    // Verify allow_delayed=true HDR peak detection flushes after the fused
+    // pass dispatch so subsequent frames adapt to the measured peak.
+    if (gpu->glsl.compute && gpu->limits.max_ssbo_size) {
+        printf("- testing allow_delayed peak detection flush\n");
+        pl_renderer peak_rr = pl_renderer_create(gpu->log, gpu);
+        pl_fmt pfmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+                                  PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE |
+                                  PL_FMT_CAP_BLITTABLE | PL_FMT_CAP_LINEAR |
+                                  PL_FMT_CAP_HOST_READABLE);
+        if (pfmt) {
+            const int pw = 64, ph = 64;
+            pl_tex psrc = pl_tex_create(gpu, pl_tex_params(
+                .w = pw, .h = ph, .format = pfmt,
+                .sampleable = true, .renderable = true, .blit_dst = true));
+            pl_tex pdst = pl_tex_create(gpu, pl_tex_params(
+                .w = pw, .h = ph, .format = pfmt,
+                .renderable = true, .host_readable = true));
+            REQUIRE(psrc && pdst);
+            // Uniform ~100 nits PQ (~0.508) inside a 10000-nit HDR10 container
+            pl_tex_clear(gpu, psrc, (float[4]) { 0.508f, 0.508f, 0.508f, 1.0f });
+
+            struct pl_frame pimg = {
+                .num_planes = 1,
+                .planes[0] = { .texture = psrc, .components = 4, .component_mapping = {0, 1, 2, 3} },
+                .color = pl_color_space_hdr10,
+            };
+            pimg.color.hdr.max_luma = 10000.0f;
+            pimg.color.hdr.min_luma = 0.005f;
+            struct pl_frame ptgt = {
+                .num_planes = 1,
+                .planes[0] = { .texture = pdst, .components = 4, .component_mapping = {0, 1, 2, 3} },
+                .color = pl_color_space_srgb,
+            };
+            struct pl_peak_detect_params pd = pl_peak_detect_default_params;
+            pd.allow_delayed = true;
+            struct pl_render_params prp = pl_render_default_params;
+            prp.peak_detect_params = &pd;
+
+            float px1[4] = {0}, px2[4] = {0};
+            REQUIRE(pl_render_image(peak_rr, &pimg, &ptgt, &prp));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+                .tex = pdst, .rc = { 0, 0, 0, 1, 1, 1 }, .ptr = px1)));
+            REQUIRE(pl_render_image(peak_rr, &pimg, &ptgt, &prp));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+                .tex = pdst, .rc = { 0, 0, 0, 1, 1, 1 }, .ptr = px2)));
+            // Frame 1 mapped against 10000 nits static metadata; Frame 2 must
+            // adapt to the measured ~100 nit peak and produce brighter output.
+            REQUIRE(px2[0] > px1[0] + 0.05f);
+            REQUIRE(pl_renderer_get_errors(peak_rr).errors == PL_RENDER_ERR_NONE);
+            pl_renderer_flush_cache(peak_rr);
+            pl_tex_destroy(gpu, &psrc);
+            pl_tex_destroy(gpu, &pdst);
+        }
+        pl_renderer_destroy(&peak_rr);
     }
 
     // TODO: embed a reference texture and ensure it matches

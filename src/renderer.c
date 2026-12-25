@@ -158,7 +158,7 @@ struct pl_renderer_t {
     uint64_t synth_key;
     uint64_t synth_group; // vsync group it was rendered for, 0 if uncapped
     uint64_t synth_config; // pl_frame_synth.signature used to render it
-    struct pl_color_space synth_target_color;
+    uint64_t synth_target_key; // target metadata key (color/repr/icc/lut/crop)
 
     // Signature of the frame whose HDR peak histogram was recorded by the
     // most recent early prepare dispatch (`PL_PREPARE_PEAK` or PRE), or 0 if
@@ -473,12 +473,14 @@ void pl_renderer_flush_frames(pl_renderer rr)
     rr->synth_key = 0;
     rr->synth_group = 0;
     rr->synth_config = 0;
+    rr->synth_target_key = 0;
     rr->synth.pre_ready = false;
 }
 
 void pl_renderer_flush_cache(pl_renderer rr)
 {
     pl_renderer_flush_frames(rr);
+    pl_tex_destroy(rr->gpu, &rr->prepare_fbo);
     pl_reset_detected_peak(rr->tone_map_state);
 }
 
@@ -1657,11 +1659,11 @@ static void hdr_update_peak(struct pass_state *pass)
     // requested via `allow_delayed` (and only when FBOs exist at all).
     pass->need_peak_fbo = !params->peak_detect_params->allow_delayed &&
                           !!pass->fbofmt[4];
-    // Only the FBO indirection guarantees that the recording shader is
-    // dispatched before the tone map is built. Without it the histogram is
-    // still part of an open shader, and flushing it would arm a buffer that no
-    // dispatch has touched yet.
-    pass->peak_detect_pending = pass->need_peak_fbo;
+    // Mark the histogram pending regardless of whether an intermediate FBO
+    // dispatches it before tone mapping (`need_peak_fbo`) or the final pass
+    // dispatches the fused shader later (`pass_output_target` /
+    // `render_frame_cached`).
+    pass->peak_detect_pending = true;
     return;
 
 cleanup:
@@ -1785,8 +1787,12 @@ static bool hdr_record_peak_next(struct pass_state *pass,
         const struct pl_plane *plane = &image->planes[i];
         // The planes are addressed by normalized coordinates, so they must
         // all share one orientation and be sampleable with `textureLod`
+        // (floating-point/normalized textures only; integer formats use
+        // integer samplers and must fall back to the fused pipeline).
         if (!plane->texture || !plane->texture->params.sampleable ||
             plane->texture->sampler_type != PL_SAMPLER_NORMAL ||
+            plane->texture->params.format->type == PL_FMT_UINT ||
+            plane->texture->params.format->type == PL_FMT_SINT ||
             plane->flipped != image->planes[ref].flipped)
             goto cleanup;
     }
@@ -3070,9 +3076,15 @@ static void pass_convert_colors(struct pass_state *pass)
         if (target->icc || linear_xyz)
             target_csp.transfer = PL_COLOR_TRC_LINEAR;
 
-        if (pass->need_peak_fbo && !img_tex(pass, img))
-            return;
-        pass_peak_flush(pass); // consume the histogram recorded by the PEAK phase
+        if (pass->need_peak_fbo) {
+            if (!img_tex(pass, img))
+                return;
+            // The FBO indirection already dispatched the recording shader;
+            // arm and opportunistically consume its histogram before tone
+            // mapping. When `need_peak_fbo` is false (fused `allow_delayed`),
+            // the shader is still open and will be flushed after dispatch.
+            pass_peak_flush(pass);
+        }
 
         // generate HDR feature map if required
         pl_tex feature_map = get_feature_map(pass);
@@ -4413,6 +4425,7 @@ bool pl_render_image(pl_renderer rr, const struct pl_frame *pimage,
     pass_convert_colors(&pass);
     if (!pass_output_target(&pass))
         goto error;
+    pass_peak_flush(&pass);
 
     pass_uninit(&pass);
     return true;
@@ -5017,6 +5030,7 @@ static bool render_frame_cached(enum pl_prepare_phase phase,
     ));
     if (!ok)
         goto error;
+    pass_peak_flush(&inter_pass);
 
     float sx = out_w / pl_rect_w(inter_pass.dst_rect),
           sy = out_h / pl_rect_h(inter_pass.dst_rect);
@@ -5144,6 +5158,8 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
     }
     const float phase = -t0 / (t1 - t0);
 
+    const uint64_t target_key = frame_metadata_key(ptarget, true, 0);
+
     // Cap the synthesis ratio by presenting one image for every `k` vsyncs.
     // The grouping is in display time, so the cadence stays uniform no matter
     // where source frame boundaries fall; the vsyncs after a group's first
@@ -5155,7 +5171,7 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
     if (group && rr->synth_group == group && rr->synth_key &&
         rr->synth_config == synth->signature && rr->synth.tex &&
         rr->synth.tex->params.w == out_w && rr->synth.tex->params.h == out_h &&
-        pl_color_space_equal(&rr->synth_target_color, &ptarget->color))
+        rr->synth_target_key == target_key)
     {
         for (int i = 0; i < rr->frames.num; i++) {
             if (rr->frames.elem[i].signature == images->signatures[pi] ||
@@ -5268,7 +5284,7 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
         rr->synth_config == synth->signature && rr->synth.tex &&
         rr->synth.tex->params.w == out_w &&
         rr->synth.tex->params.h == out_h &&
-        pl_color_space_equal(&rr->synth_target_color, &ptarget->color))
+        rr->synth_target_key == target_key)
     {
         PL_TRACE(rr, "Reusing synthesized frame at phase %f", phase);
         synth_notify(synth, PL_SYNTH_STATUS_REPEATED, source_ratio, repeat);
@@ -5383,7 +5399,7 @@ static enum mix_synth_result mix_synth(pl_renderer rr,
     rr->synth_key = key;
     rr->synth_group = group;
     rr->synth_config = synth->signature;
-    rr->synth_target_color = ptarget->color;
+    rr->synth_target_key = target_key;
     PL_TRACE(rr, "Synthesized frame between 0x%llx and 0x%llx at phase %f",
              (unsigned long long) sig[0], (unsigned long long) sig[1], phase);
     synth_notify(synth, PL_SYNTH_STATUS_SYNTHESIZED, source_ratio, repeat);
