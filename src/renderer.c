@@ -1759,11 +1759,25 @@ static bool hdr_record_peak_next(struct pass_state *pass,
         goto cleanup; // LUT handles tone mapping
 
     // These need more than the plain matrix decode below (RPU reshaping and
-    // enhancement layer composition, linear light decoding, an image LUT or
-    // ICC profile). Leave them to the fused path, which has the real pipeline.
+    // enhancement layer composition, linear light decoding, an image LUT, an
+    // ICC profile, or a user hook that runs before tone mapping). Leave them
+    // to the fused path, which has the real pipeline.
     if (image->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION ||
-        image->repr.sys == PL_COLOR_SYSTEM_XYZ || image->lut || image->icc)
+        image->repr.sys == PL_COLOR_SYSTEM_XYZ ||
+        image->repr.sys == PL_COLOR_SYSTEM_BT_2020_C ||
+        image->lut || image->icc)
         goto cleanup;
+
+    const enum pl_hook_stage pre_peak_hooks =
+        PL_HOOK_RGB_INPUT | PL_HOOK_LUMA_INPUT | PL_HOOK_CHROMA_INPUT |
+        PL_HOOK_ALPHA_INPUT | PL_HOOK_XYZ_INPUT | PL_HOOK_CHROMA_SCALED |
+        PL_HOOK_ALPHA_SCALED | PL_HOOK_NATIVE | PL_HOOK_RGB | PL_HOOK_LINEAR |
+        PL_HOOK_SIGMOID | PL_HOOK_PRE_KERNEL | PL_HOOK_POST_KERNEL |
+        PL_HOOK_SCALED;
+    for (int i = 0; i < params->num_hooks; i++) {
+        if (params->hooks[i] && (params->hooks[i]->stages & pre_peak_hooks))
+            goto cleanup;
+    }
 
     const int ref = frame_ref(image);
     pl_tex tex = image->planes[ref].texture;
@@ -1781,15 +1795,32 @@ static bool hdr_record_peak_next(struct pass_state *pass,
     if (ptype != PLANE_LUMA && ptype != PLANE_RGB)
         goto cleanup;
 
+    // Sample only inside the active crop region (e.g. excluding 1088-tall
+    // decoder alignment padding on 1080p hardware surfaces, or user crops).
+    pl_rect2df crop = image->crop;
+    if (!pl_rect_w(crop) || !pl_rect_h(crop)) {
+        crop = (pl_rect2df) { .x1 = tex->params.w, .y1 = tex->params.h };
+    } else {
+        pl_rect2df_normalize(&crop);
+    }
+    float x0 = PL_CLAMP(crop.x0, 0.0f, (float) tex->params.w);
+    float x1 = PL_CLAMP(crop.x1, x0,   (float) tex->params.w);
+    float y0 = PL_CLAMP(crop.y0, 0.0f, (float) tex->params.h);
+    float y1 = PL_CLAMP(crop.y1, y0,   (float) tex->params.h);
+    if (image->planes[ref].flipped) {
+        float fy0 = tex->params.h - y1;
+        float fy1 = tex->params.h - y0;
+        y0 = fy0;
+        y1 = fy1;
+    }
+
     // The kernel runs on a fixed 16x16 grid. Dispatch only the groups that lie
-    // fully inside the plane: a partial edge group would sample clamped
-    // coordinates and fold duplicated edge pixels into the histogram, biasing
-    // both the percentile and the work-group average. Dropping the <16 pixel
-    // border instead keeps every counted pixel counted exactly once. Planes
-    // smaller than one group have no fully covered group at all, so they stay
-    // on the fused path.
-    int groups_x = tex->params.w / 16;
-    int groups_y = tex->params.h / 16;
+    // fully inside the cropped plane: a partial edge group would sample outside
+    // the crop or clamped coordinates and bias both the percentile and the
+    // work-group average. Dropping the <16 pixel border instead keeps every
+    // counted pixel counted exactly once.
+    int groups_x = (int) floorf(x1 - x0) / 16;
+    int groups_y = (int) floorf(y1 - y0) / 16;
     if (groups_x < 1 || groups_y < 1)
         goto cleanup;
 
@@ -1807,14 +1838,20 @@ static bool hdr_record_peak_next(struct pass_state *pass,
         },
         .binding.object = tex,
     });
+    float origin[2] = { x0, y0 };
+    ident_t origin_v = sh_var(sh, (struct pl_shader_var) {
+        .var     = pl_var_vec2("peak_origin"),
+        .data    = origin,
+        .dynamic = true,
+    });
 
     GLSL("// hdr_record_peak_next                                        \n"
          "vec4 color = vec4("$", vec2("$"), 1.0);                        \n"
          "{                                                              \n"
          "vec4 tmp;                                                      \n"
-         "vec2 pos = (vec2(gl_GlobalInvocationID.xy) + vec2(0.5)) /      \n"
+         "vec2 pos = (vec2(gl_GlobalInvocationID.xy) + "$" + vec2(0.5)) /\n"
          "           vec2(textureSize("$", 0));                          \n",
-         SH_FLOAT(neutral_luma), SH_FLOAT(neutral_chroma), ref_tex);
+         SH_FLOAT(neutral_luma), SH_FLOAT(neutral_chroma), origin_v, ref_tex);
 
     for (int i = 0; i < image->num_planes; i++) {
         const struct pl_plane *plane = &image->planes[i];

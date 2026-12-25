@@ -1353,6 +1353,118 @@ static void pl_early_peak_tests(pl_gpu gpu)
         pl_tex_destroy(gpu, &chroma_tex);
     }
 
+    // Padded surface (like 1080p in a 1088-tall decoder texture): bright
+    // padding outside `image.crop` must not pollute the early histogram, and a
+    // pre-peak RGB hook (like range conversion) must fall back to the fused
+    // pipeline so the histogram reflects the hook's output.
+    {
+        enum { PAD = 16, PAD_H = SIZE + PAD };
+        uint16_t (*pad_luma)[SIZE] = malloc(sizeof(uint16_t[PAD_H][SIZE]));
+        uint16_t (*pad_chroma)[SIZE] = malloc(sizeof(uint16_t[PAD_H / 2][SIZE]));
+        REQUIRE(pad_luma && pad_chroma);
+        struct pl_color_repr repr = {
+            .sys = PL_COLOR_SYSTEM_BT_2020_NC,
+            .levels = PL_COLOR_LEVELS_LIMITED,
+            .bits = { .sample_depth = 16, .color_depth = 10, .bit_shift = 6 },
+        };
+        struct pl_color_repr tmp = repr;
+        const float scale = pl_color_repr_normalize(&tmp);
+        pl_transform3x3 rgb2yuv = pl_color_repr_decode(&tmp, NULL);
+        pl_transform3x3_invert(&rgb2yuv);
+        float c1000[3], c10000[3];
+        for (int c = 0; c < 3; c++) {
+            c1000[c]  = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 1000.0f);
+            c10000[c] = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 10000.0f);
+        }
+        pl_transform3x3_apply(&rgb2yuv, c1000);
+        pl_transform3x3_apply(&rgb2yuv, c10000);
+        for (int y = 0; y < PAD_H; y++) {
+            const float *yuv = y < SIZE ? c1000 : c10000;
+            uint16_t code[3];
+            for (int c = 0; c < 3; c++)
+                code[c] = lrintf(yuv[c] / scale * 0xFFFF / 64.0f) << 6;
+            for (int x = 0; x < SIZE; x++) {
+                pad_luma[y][x] = code[0];
+                pad_chroma[y / 2][x] = code[1 + (x & 1)];
+            }
+        }
+        pl_tex luma_tex = pl_tex_create(gpu, pl_tex_params(
+            .w = SIZE, .h = PAD_H, .format = luma_fmt,
+            .sampleable = true, .initial_data = pad_luma));
+        pl_tex chroma_tex = pl_tex_create(gpu, pl_tex_params(
+            .w = SIZE / 2, .h = PAD_H / 2, .format = chroma_fmt,
+            .sampleable = true, .initial_data = pad_chroma));
+        REQUIRE(luma_tex && chroma_tex);
+        struct pl_frame image = {
+            .num_planes = 2,
+            .planes = {
+                { .texture = luma_tex, .components = 1, .component_mapping = {0} },
+                { .texture = chroma_tex, .components = 2, .component_mapping = {1, 2} },
+            },
+            .repr  = repr,
+            .color = pl_color_space_hdr10,
+            .crop  = { .x1 = SIZE, .y1 = SIZE },
+        };
+        struct pl_frame target = {
+            .num_planes = 1,
+            .planes = {{ .texture = fbo, .components = 4,
+                         .component_mapping = {0, 1, 2, 3} }},
+            .repr  = pl_color_repr_rgb,
+            .color = pl_color_space_srgb,
+            .crop  = { .x1 = SIZE, .y1 = SIZE },
+        };
+        struct pl_peak_detect_params peak_params = pl_peak_detect_default_params;
+        peak_params.percentile = 100.0f;
+        peak_params.allow_delayed = false;
+        struct pl_render_params params = pl_render_default_params;
+        params.peak_detect_params = &peak_params;
+        params.deband_params = NULL;
+        params.upscaler = NULL;
+        const struct pl_frame *frames[] = { &image };
+        const uint64_t signature = 0xB100;
+        const double timestamp = 0.0;
+        const struct pl_frame_mix mix = {
+            .num_frames = 1, .frames = frames, .signatures = &signature,
+            .timestamps = &timestamp, .vsync_duration = 1.0,
+        };
+
+        // 1) Cropped/padded texture: early peak must ignore the 10000-nit padding
+        pl_renderer rr = pl_renderer_create(gpu->log, gpu);
+        REQUIRE(pl_render_image_prepare(rr, &mix, &target, &params, PL_PREPARE_PRE));
+        REQUIRE(pl_render_image_prepare(rr, &mix, &target, &params, PL_PREPARE_POST));
+        pl_gpu_finish(gpu);
+        struct pl_hdr_metadata hdr = {0};
+        REQUIRE(pl_renderer_get_hdr_metadata(rr, &hdr));
+        REQUIRE_FEQ(pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, hdr.scene_max[0]),
+                    pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 1000.0f), 5e-3);
+        pl_renderer_destroy(&rr);
+
+        // 2) Pre-peak RGB hook: early peak must bail out so the hook's level wins
+        static const char hook_src[] =
+            "//!HOOK MAINPRESUB\n"
+            "//!BIND HOOKED\n"
+            "vec4 hook() { return vec4(0.5, 0.5, 0.5, 1.0); }\n";
+        const struct pl_hook *hook =
+            pl_mpv_user_shader_parse(gpu, hook_src, sizeof(hook_src) - 1);
+        REQUIRE(hook);
+        params.hooks = &hook;
+        params.num_hooks = 1;
+        rr = pl_renderer_create(gpu->log, gpu);
+        REQUIRE(pl_render_image_prepare(rr, &mix, &target, &params, PL_PREPARE_PRE));
+        REQUIRE(pl_render_image_prepare(rr, &mix, &target, &params, PL_PREPARE_POST));
+        pl_gpu_finish(gpu);
+        hdr = (struct pl_hdr_metadata) {0};
+        REQUIRE(pl_renderer_get_hdr_metadata(rr, &hdr));
+        REQUIRE_FEQ(hdr.max_pq_y, 0.5f, 5e-3);
+        pl_renderer_destroy(&rr);
+        pl_mpv_user_shader_destroy(&hook);
+
+        pl_tex_destroy(gpu, &luma_tex);
+        pl_tex_destroy(gpu, &chroma_tex);
+        free(pad_luma);
+        free(pad_chroma);
+    }
+
     pl_tex_destroy(gpu, &fbo);
     free(luma);
     free(chroma);
