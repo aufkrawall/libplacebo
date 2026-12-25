@@ -118,6 +118,44 @@ static void swapchain_test(pl_d3d12 d3d12)
         REQUIRE(pl_swapchain_submit_frame(sw));
         pl_swapchain_swap_buffers(sw);
     }
+    // Dynamic HDR10+/DV fields must not be mirrored into the swapchain's
+    // static output_csp (which would force per-frame DXGI reconfiguration),
+    // and HDR metadata must not leak onto SDR BT.2020 outputs.
+    struct pl_color_space hdr_dyn = pl_color_space_hdr10;
+    hdr_dyn.hdr.max_luma = 1000.0f;
+    hdr_dyn.hdr.min_luma = 0.005f;
+    hdr_dyn.hdr.max_cll = 800.0f;
+    hdr_dyn.hdr.max_fall = 200.0f;
+    hdr_dyn.hdr.scene_avg = 123.0f;
+    hdr_dyn.hdr.scene_max[0] = 456.0f;
+    pl_swapchain_colorspace_hint(sw, &hdr_dyn);
+    {
+        struct pl_swapchain_frame frame;
+        REQUIRE(pl_swapchain_start_frame(sw, &frame));
+        REQUIRE(frame.color_space.hdr.scene_avg == 0.0f);
+        REQUIRE(frame.color_space.hdr.scene_max[0] == 0.0f);
+        pl_tex_clear(sw->gpu, frame.fbo, (float[4]) { 0.1f, 0.2f, 0.3f, 1.0f });
+        REQUIRE(pl_swapchain_submit_frame(sw));
+        pl_swapchain_swap_buffers(sw);
+    }
+
+    struct pl_color_space sdr_wide = {
+        .primaries = PL_COLOR_PRIM_BT_2020,
+        .transfer = PL_COLOR_TRC_GAMMA22,
+        .hdr = { .max_cll = 1000.0f, .max_fall = 400.0f },
+    };
+    pl_swapchain_colorspace_hint(sw, &sdr_wide);
+    {
+        struct pl_swapchain_frame frame;
+        REQUIRE(pl_swapchain_start_frame(sw, &frame));
+        REQUIRE(!pl_color_transfer_is_hdr(frame.color_space.transfer));
+        REQUIRE(frame.color_space.hdr.max_cll == 0.0f);
+        REQUIRE(frame.color_space.hdr.max_fall == 0.0f);
+        pl_tex_clear(sw->gpu, frame.fbo, (float[4]) { 0.1f, 0.2f, 0.3f, 1.0f });
+        REQUIRE(pl_swapchain_submit_frame(sw));
+        pl_swapchain_swap_buffers(sw);
+    }
+
     frame_done_test(d3d12, sw);
 
     width = 80;
@@ -456,13 +494,205 @@ static void no_implicit_submit_test(pl_d3d12 d3d12)
         pl_d3d12_timer_end(gpu, timer);
         REQUIRE(pl_timer_query(gpu, timer) == 0);
     }
+    // Polling an already-submitted buffer or texture must not split an
+    // unrelated open command list.
+    pl_buf polled_buf = pl_buf_create(gpu, pl_buf_params(
+        .size = 256, .host_writable = true, .host_readable = true));
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+    pl_tex polled_tex = fmt ? pl_tex_create(gpu, pl_tex_params(
+        .w = 4, .h = 4, .format = fmt, .host_writable = true)) : NULL;
+    REQUIRE(polled_buf && polled_tex);
+    static uint8_t zero[256] = {0};
+    pl_buf_write(gpu, polled_buf, 0, zero, sizeof(zero));
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = polled_tex, .ptr = zero)));
+    // Submit and stage readback for polled_buf before opening the unrelated list
+    pl_buf_poll(gpu, polled_buf, UINT64_MAX);
+    pl_tex_poll(gpu, polled_tex, UINT64_MAX);
+    uint64_t pre_poll_fence = p->last_submit;
+
+    cmd = pl_d3d12_cmd_begin(gpu);
+    REQUIRE(cmd);
+    REQUIRE(!pl_buf_poll(gpu, polled_buf, 0));
+    REQUIRE(!pl_tex_poll(gpu, polled_tex, 0));
     pl_buf_destroy(gpu, &victim);
-    REQUIRE(p->last_submit == fence);
+    REQUIRE(p->last_submit == pre_poll_fence);
     REQUIRE(pl_d3d12_cmd_begin(gpu) == cmd);
     pl_gpu_finish(gpu);
     if (timer)
         pl_timer_query(gpu, timer);
+    pl_tex_destroy(gpu, &polled_tex);
+    pl_buf_destroy(gpu, &polled_buf);
     pl_timer_destroy(gpu, &timer);
+}
+
+// Waiting on a host-mapped buffer that was bound in the currently open command
+// list must submit the open list instead of deadlocking on an unsubmitted fence.
+static void mapped_buf_open_cmd_write_test(pl_d3d12 d3d12)
+{
+    pl_gpu gpu = d3d12->gpu;
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+    REQUIRE(fmt);
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 4, .h = 4, .format = fmt, .host_writable = true, .host_readable = true));
+    REQUIRE(tex);
+
+    const size_t pitch = PL_ALIGN2(4 * 4, gpu->limits.align_tex_xfer_pitch);
+    const size_t buf_size = pitch * 4;
+    pl_buf mapped = pl_buf_create(gpu, pl_buf_params(
+        .size = buf_size,
+        .host_mapped = true,
+        .host_writable = true,
+        .host_readable = true));
+    REQUIRE(mapped && mapped->data);
+
+    uint8_t *pat1 = pl_alloc(NULL, buf_size);
+    uint8_t *pat2 = pl_alloc(NULL, buf_size);
+    memset(pat1, 0x3A, buf_size);
+    memset(pat2, 0xC5, buf_size);
+    memcpy(mapped->data, pat1, buf_size);
+
+    // Records CopyTextureRegion from `mapped` on the open command list without
+    // submitting; mapped->last_use now points to `next_fence + 1`.
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex, .buf = mapped, .row_pitch = pitch)));
+    // Writing `mapped` must auto-submit and wait rather than deadlocking.
+    pl_buf_write(gpu, mapped, 0, pat2, buf_size);
+
+    uint8_t got[4 * 4 * 4] = {0};
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = got)));
+    for (size_t i = 0; i < sizeof(got); i++)
+        REQUIRE(got[i] == 0x3A);
+    REQUIRE(memcmp(mapped->data, pat2, buf_size) == 0);
+
+    pl_free(pat1);
+    pl_free(pat2);
+    pl_buf_destroy(gpu, &mapped);
+    pl_tex_destroy(gpu, &tex);
+}
+
+struct dl_cb_ctx {
+    int calls;
+};
+
+static void dl_done_cb(void *priv)
+{
+    struct dl_cb_ctx *ctx = priv;
+    ctx->calls++;
+}
+
+// Downloading a texture into a persistently host-mapped (UPLOAD heap) buffer
+// must stage through a READBACK resource so D3D12 does not illegally issue
+// CopyTextureRegion into an UPLOAD heap resource.
+static void mapped_buf_tex_download_test(pl_d3d12 d3d12)
+{
+    pl_gpu gpu = d3d12->gpu;
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+    REQUIRE(fmt);
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 8, .h = 4, .format = fmt, .host_writable = true, .host_readable = true));
+    REQUIRE(tex);
+
+    uint8_t src[8 * 4 * 4];
+    for (size_t i = 0; i < sizeof(src); i++)
+        src[i] = (uint8_t) ((i * 37 + 11) & 0xFF);
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = src)));
+
+    const size_t pitch = PL_ALIGN2(8 * 4, gpu->limits.align_tex_xfer_pitch);
+    const size_t offset = gpu->limits.align_tex_xfer_offset;
+    pl_buf mapped = pl_buf_create(gpu, pl_buf_params(
+        .size = offset + pitch * 4,
+        .host_mapped = true,
+        .host_readable = true));
+    REQUIRE(mapped && mapped->data);
+    memset(mapped->data, 0, mapped->params.size);
+
+    // Synchronous path
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .buf = mapped, .buf_offset = offset, .row_pitch = pitch)));
+    for (int y = 0; y < 4; y++) {
+        REQUIRE(memcmp(mapped->data + offset + y * pitch,
+                       src + y * 8 * 4, 8 * 4) == 0);
+    }
+
+    // Async callback path
+    memset(mapped->data, 0, mapped->params.size);
+    struct dl_cb_ctx cb = {0};
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .buf = mapped, .buf_offset = offset, .row_pitch = pitch,
+        .callback = dl_done_cb, .priv = &cb)));
+    pl_gpu_finish(gpu);
+    REQUIRE(cb.calls == 1);
+    for (int y = 0; y < 4; y++) {
+        REQUIRE(memcmp(mapped->data + offset + y * pitch,
+                       src + y * 8 * 4, 8 * 4) == 0);
+    }
+
+    pl_buf_destroy(gpu, &mapped);
+    pl_tex_destroy(gpu, &tex);
+}
+
+// Holding multiple planes with `defer_submit = true` on all but the last plane
+// batches all transitions into a single queue submission.
+static void batched_hold_test(pl_d3d12 d3d12)
+{
+    pl_gpu gpu = d3d12->gpu;
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
+    ID3D12Resource *video = NULL;
+    ID3D12Fence *fence = NULL;
+    D3D12_HEAP_PROPERTIES heap = { .Type = D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC desc = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = 64,
+        .Height = 64,
+        .DepthOrArraySize = 1,
+        .MipLevels = 1,
+        .Format = DXGI_FORMAT_NV12,
+        .SampleDesc.Count = 1,
+        .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    HRESULT hr = ID3D12Device_CreateCommittedResource(d3d12->device, &heap,
+        D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, NULL,
+        &IID_ID3D12Resource, (void **) &video);
+    if (FAILED(hr))
+        return;
+    REQUIRE(SUCCEEDED(ID3D12Device_CreateFence(d3d12->device, 0,
+        D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **) &fence)));
+
+    pl_tex y = pl_d3d12_wrap(gpu, pl_d3d12_wrap_params(
+        .resource = video, .format = DXGI_FORMAT_R8_UNORM,
+        .width = 64, .height = 64, .plane_slice = 0));
+    pl_tex uv = pl_d3d12_wrap(gpu, pl_d3d12_wrap_params(
+        .resource = video, .format = DXGI_FORMAT_R8G8_UNORM,
+        .width = 32, .height = 32, .plane_slice = 1));
+    REQUIRE(y && uv);
+
+    pl_d3d12_release_ex(gpu, pl_d3d12_release_params(
+        .tex = y, .state = D3D12_RESOURCE_STATE_COMMON));
+    pl_d3d12_release_ex(gpu, pl_d3d12_release_params(
+        .tex = uv, .state = D3D12_RESOURCE_STATE_COMMON));
+    REQUIRE(pl_d3d12_transition_tex(gpu, y, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+    REQUIRE(pl_d3d12_transition_tex(gpu, uv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+    pl_gpu_finish(gpu);
+
+    uint64_t before = p->last_submit;
+    REQUIRE(pl_d3d12_hold_ex(gpu, pl_d3d12_hold_params(
+        .tex = y, .state = D3D12_RESOURCE_STATE_COMMON,
+        .defer_submit = true)));
+    REQUIRE(p->last_submit == before);
+    REQUIRE(pl_d3d12_hold_ex(gpu, pl_d3d12_hold_params(
+        .tex = uv, .state = D3D12_RESOURCE_STATE_COMMON,
+        .signal = { fence, 1 })));
+    REQUIRE(p->last_submit == before + 1);
+    pl_gpu_finish(gpu);
+    REQUIRE(ID3D12Fence_GetCompletedValue(fence) >= 1);
+
+    pl_tex_destroy(gpu, &uv);
+    pl_tex_destroy(gpu, &y);
+    ID3D12Fence_Release(fence);
+    ID3D12Resource_Release(video);
 }
 
 // The upload pages of large transfers are recycled instead of reallocated
@@ -646,6 +876,9 @@ int main(void)
     shared_fence_event_test(d3d12);
     polled_readback_test(d3d12);
     no_implicit_submit_test(d3d12);
+    mapped_buf_open_cmd_write_test(d3d12);
+    mapped_buf_tex_download_test(d3d12);
+    batched_hold_test(d3d12);
     upload_page_recycle_test(d3d12);
     fence_interop_test(d3d12);
     array_interop_test(d3d12);

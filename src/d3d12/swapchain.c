@@ -153,7 +153,19 @@ static struct pl_color_space output_color_space(
     default:
         return pl_color_space_srgb;
     }
-    output.hdr = hint->hdr;
+    // Copy only static HDR10 mastering/light-level metadata (and only for HDR
+    // outputs). Copying per-frame dynamic HDR10+/DV fields (scene_max,
+    // scene_avg, ootf, bezier) would make pl_color_space_equal() fail every
+    // frame and force costly DXGI SetColorSpace1()/SetHDRMetaData() round-trips.
+    if (pl_color_transfer_is_hdr(output.transfer)) {
+        output.hdr = (struct pl_hdr_metadata) {
+            .prim     = hint->hdr.prim,
+            .min_luma = hint->hdr.min_luma,
+            .max_luma = hint->hdr.max_luma,
+            .max_cll  = hint->hdr.max_cll,
+            .max_fall = hint->hdr.max_fall,
+        };
+    }
     return output;
 }
 
@@ -313,7 +325,7 @@ static bool apply_color_config(pl_swapchain sw,
     if (SUCCEEDED(IDXGISwapChain3_QueryInterface(p->swapchain,
             &IID_IDXGISwapChain4, (void **) &swapchain4)))
     {
-        bool hdr = color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        bool hdr = pl_color_transfer_is_hdr(output.transfer);
         DXGI_HDR_METADATA_HDR10 metadata = hdr10_metadata(&output.hdr);
         hr = IDXGISwapChain4_SetHDRMetaData(swapchain4,
             hdr ? DXGI_HDR_METADATA_TYPE_HDR10 : DXGI_HDR_METADATA_TYPE_NONE,
@@ -449,6 +461,17 @@ static bool sw_submit_frame(pl_swapchain sw)
     bool ok = pl_d3d12_hold_ex(sw->gpu, pl_d3d12_hold_params(
         .tex = p->backbuffer,
         .state = D3D12_RESOURCE_STATE_PRESENT));
+    if (!ok) {
+        // Do not leave a failed/unheld wrapper cached in `p->backbuffers`
+        // where a subsequent start_frame() would reuse it in an inconsistent
+        // state.
+        for (int i = 0; i < PL_ARRAY_SIZE(p->backbuffers); i++) {
+            if (p->backbuffers[i] == p->backbuffer) {
+                pl_tex_destroy(sw->gpu, &p->backbuffers[i]);
+                break;
+            }
+        }
+    }
     // The wrapper stays cached (and held) until this backbuffer index comes
     // around again; only the "a frame is active" marker is cleared here.
     p->backbuffer = NULL;
