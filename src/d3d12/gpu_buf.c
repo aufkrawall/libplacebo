@@ -366,6 +366,8 @@ void pl_d3d12_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset, pl_buf src,
         return;
     }
     if (src_p->map) {
+        if (src_p->last_use)
+            pl_d3d12_wait_fence(gpu, src_p->last_use);
         pl_d3d12_buf_write(gpu, dst, dst_offset,
                            src_p->map + src_offset, size);
         return;
@@ -390,10 +392,11 @@ bool pl_d3d12_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
     // Reading back a buffer that lives in a DEFAULT heap requires a GPU copy.
     // Make it part of what is being polled for: otherwise the poll reports the
     // buffer as idle, and the following `pl_buf_read` then blocks on its copy
-    // getting through all of the work submitted since.
-    if (buf->params.host_readable && !buf_p->map && !buf_p->readback_valid &&
-        !stage_readback(gpu, buf, 0, buf->params.size))
-        return false;
+    // getting through all of the work submitted since. If staging fails, still
+    // poll the buffer's existing fence so we never claim an in-flight buffer is
+    // idle.
+    if (buf->params.host_readable && !buf_p->map && !buf_p->readback_valid)
+        stage_readback(gpu, buf, 0, buf->params.size);
 
     pl_d3d12_cmd_submit(gpu);
     return !pl_d3d12_poll_fence(gpu, buf_p->last_use, timeout);

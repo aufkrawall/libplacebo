@@ -376,6 +376,34 @@ static void polled_readback_test(pl_d3d12 d3d12)
     REQUIRE(pl_buf_read(gpu, buf, 0, out, sizeof(out)));
     REQUIRE_MEMEQ(out, data, sizeof(data));
 
+    // Copying from a GPU-written mapped (READBACK) buffer into a DEFAULT
+    // buffer must wait for the GPU write before reading src_p->map.
+    pl_fmt rfmt = pl_find_fmt(gpu, PL_FMT_UINT, 1, 32, 32,
+                              PL_FMT_CAP_HOST_READABLE);
+    if (rfmt) {
+        uint32_t tex_data[64];
+        for (int i = 0; i < 64; i++)
+            tex_data[i] = 0x3000 + i;
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = 64, .h = 1, .format = rfmt, .host_readable = true,
+            .initial_data = tex_data,
+        ));
+        pl_buf rb = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(tex_data),
+            .host_readable = true,
+        ));
+        REQUIRE(tex && rb);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .buf = rb, .row_pitch = sizeof(tex_data),
+        )));
+        // No pl_gpu_finish() here: pl_buf_copy must wait for the download.
+        pl_buf_copy(gpu, buf, 0, rb, 0, sizeof(tex_data));
+        REQUIRE(pl_buf_read(gpu, buf, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(out, tex_data, sizeof(tex_data));
+        pl_buf_destroy(gpu, &rb);
+        pl_tex_destroy(gpu, &tex);
+    }
+
     pl_buf_destroy(gpu, &buf);
     pl_gpu_finish(gpu);
 }
