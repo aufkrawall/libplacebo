@@ -51,7 +51,8 @@ PL_PACKED_END
 
 static uint64_t d3d12_pass_cache_signature(pl_gpu gpu,
                                            const struct pl_pass_params *params,
-                                           enum glsl_shader_stage stage)
+                                           enum glsl_shader_stage stage,
+                                           int num_workgroups_binding)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
 
@@ -60,6 +61,18 @@ static uint64_t d3d12_pass_cache_signature(pl_gpu gpu,
     pl_hash_merge(&hash, pl_str0_hash(params->glsl_shader));
     if (params->type == PL_PASS_RASTER && stage == GLSL_SHADER_VERTEX)
         pl_hash_merge(&hash, pl_str0_hash(params->vertex_shader));
+
+    // Descriptor layout and synthetic num_workgroups CBV slot directly shape
+    // the HLSL register mappings baked into the compiled DXBC bytecode.
+    pl_hash_merge(&hash, (uint64_t) params->num_descriptors);
+    for (int i = 0; i < params->num_descriptors; i++) {
+        const struct pl_desc *desc = &params->descriptors[i];
+        pl_hash_merge(&hash, (uint64_t) desc->type);
+        pl_hash_merge(&hash, (uint64_t) desc->binding);
+        pl_hash_merge(&hash, (uint64_t) desc->access);
+    }
+    if (stage == GLSL_SHADER_COMPUTE)
+        pl_hash_merge(&hash, (uint64_t) num_workgroups_binding);
 
     // Compiler/toolchain versions change the generated DXBC bytecode, so they
     // are part of the verification signature.
@@ -126,7 +139,8 @@ static bool compile_shader(pl_gpu gpu, struct pl_pass_t *pass,
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     pl_cache cache = pl_gpu_cache(gpu);
     pl_cache_obj obj = {0};
-    obj.key = d3d12_pass_cache_signature(gpu, &pass->params, stage);
+    obj.key = d3d12_pass_cache_signature(gpu, &pass->params, stage,
+                                         num_workgroups_binding);
     if (cache && pl_cache_get(cache, &obj)) {
         if (obj.size >= sizeof(struct d3d12_cache_header)) {
             const struct d3d12_cache_header *hdr = obj.data;
@@ -846,6 +860,10 @@ static bool bind_descriptors(pl_gpu gpu,
                 if (!pl_d3d12_transition_tex(gpu, tex,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     return false;
+                if (!tex_p->has_uav) {
+                    PL_ERR(gpu, "Storage D3D12 texture has no unordered-access view");
+                    return false;
+                }
                 source = tex_p->uav;
                 uav_barrier(cmd, tex_p->resource);
             }
@@ -857,10 +875,18 @@ static bool bind_descriptors(pl_gpu gpu,
                 pl_d3d12_transition_buf(gpu, buf,
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                if (!buf_p->has_srv) {
+                    PL_ERR(gpu, "Sampled D3D12 buffer has no shader resource view");
+                    return false;
+                }
                 source = buf_p->srv;
             } else {
                 pl_d3d12_transition_buf(gpu, buf,
                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (!buf_p->has_uav) {
+                    PL_ERR(gpu, "Storage D3D12 buffer has no unordered-access view");
+                    return false;
+                }
                 source = buf_p->uav;
                 uav_barrier(cmd, buf_p->resource);
             }
@@ -977,6 +1003,10 @@ void pl_d3d12_pass_run(pl_gpu gpu,
                         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)));
 
         struct pl_tex_d3d12 *target = PL_PRIV(params->target);
+        if (!target->has_rtv) {
+            PL_ERR(gpu, "Raster D3D12 target has no render-target view");
+            goto done;
+        }
         if (!pl_d3d12_transition_tex(gpu, params->target,
                                      D3D12_RESOURCE_STATE_RENDER_TARGET))
             goto done;

@@ -176,7 +176,7 @@ void pl_d3d12_report_dred(struct d3d12_ctx *ctx)
 {
     // DRED is requested only with the debug path and is queried dynamically,
     // so the Windows 10 1607 runtime remains a valid baseline.
-    if (!ctx->iqueue && !ctx->debug_dev)
+    if (!ctx->iqueue && !ctx->debug_dev && !ctx->debug_dev2)
         return;
 
     ID3D12DeviceRemovedExtendedData *dred = NULL;

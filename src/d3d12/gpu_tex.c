@@ -469,6 +469,11 @@ bool pl_d3d12_hold_ex(pl_gpu gpu,
 
     if (!pl_d3d12_transition_tex(gpu, params->tex, params->state))
         return false;
+    if (params->defer_submit && !params->signal.fence) {
+        tex_p->last_use = pl_d3d12_pending_fence(gpu);
+        tex_p->held = true;
+        return !p->ctx->is_failed;
+    }
     uint64_t expected = pl_d3d12_pending_fence(gpu);
     uint64_t internal = pl_d3d12_cmd_submit(gpu);
     if (internal < expected || p->ctx->is_failed)
@@ -655,7 +660,6 @@ bool pl_d3d12_tex_upload(pl_gpu gpu,
         src_resource = buf_p->resource;
         pl_d3d12_transition_buf(gpu, params->buf,
                                 D3D12_RESOURCE_STATE_COPY_SOURCE);
-        buf_p->last_use = pl_d3d12_pending_fence(gpu);
     } else {
         size_t row_size = pl_rect_w(params->rc) * tex->params.format->texel_size;
         size_t height = PL_MAX(pl_rect_h(params->rc), 1);
@@ -695,7 +699,12 @@ bool pl_d3d12_tex_upload(pl_gpu gpu,
     ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &dst, params->rc.x0,
         params->rc.y0, params->rc.z0, &src, NULL);
     pl_d3d12_timer_end(gpu, params->timer);
-    tex_p->last_use = pl_d3d12_pending_fence(gpu);
+    uint64_t pending = pl_d3d12_pending_fence(gpu);
+    tex_p->last_use = pending;
+    if (params->buf) {
+        struct pl_buf_d3d12 *buf_p = PL_PRIV(params->buf);
+        buf_p->last_use = pending;
+    }
     if (params->callback)
         pl_d3d12_schedule_callback_pending(gpu, params->callback, params->priv);
     return true;
@@ -784,18 +793,28 @@ bool pl_d3d12_tex_download(pl_gpu gpu,
             pl_d3d12_timer_end(gpu, params->timer);
         pl_buf_destroy(gpu, &tmp);
         pl_free(slices);
-        if (ok && params->callback)
-            params->callback(params->priv);
+        if (ok && params->callback) {
+            struct pl_buf_d3d12 *buf_p = params->buf ? PL_PRIV(params->buf) : NULL;
+            if (buf_p && !buf_p->map) {
+                pl_d3d12_schedule_callback(gpu, params->callback, params->priv);
+            } else {
+                params->callback(params->priv);
+            }
+        }
         return ok;
     }
 
+    struct pl_buf_d3d12 *dst_buf_p = params->buf ? PL_PRIV(params->buf) : NULL;
+    // Persistently mapped buffers live on an UPLOAD heap (permanently
+    // GENERIC_READ) and cannot be a CopyTextureRegion destination, so stage
+    // through a temporary READBACK resource just like a host-pointer download.
+    bool host = !params->buf || dst_buf_p->map != NULL;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
     UINT64 alloc_size;
-    make_footprint(tex, params, params->buf_offset, &footprint, &alloc_size);
+    make_footprint(tex, params, host ? 0 : params->buf_offset,
+                   &footprint, &alloc_size);
     ID3D12Resource *dst_resource = NULL;
-    bool host = !params->buf;
-    if (params->buf) {
-        struct pl_buf_d3d12 *buf_p = PL_PRIV(params->buf);
+    if (!host) {
         if ((params->buf_offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) ||
             (params->row_pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))
         {
@@ -804,10 +823,9 @@ bool pl_d3d12_tex_download(pl_gpu gpu,
         }
         footprint.Offset = params->buf_offset;
         footprint.Footprint.RowPitch = params->row_pitch;
-        dst_resource = buf_p->resource;
+        dst_resource = dst_buf_p->resource;
         pl_d3d12_transition_buf(gpu, params->buf,
                                 D3D12_RESOURCE_STATE_COPY_DEST);
-        buf_p->last_use = pl_d3d12_pending_fence(gpu);
     } else {
         D3D12_HEAP_PROPERTIES heap = { .Type = D3D12_HEAP_TYPE_READBACK };
         D3D12_RESOURCE_DESC desc = {
@@ -848,6 +866,7 @@ bool pl_d3d12_tex_download(pl_gpu gpu,
     pl_d3d12_timer_end(gpu, params->timer);
     tex_p->last_use = pl_d3d12_pending_fence(gpu);
     if (!host) {
+        dst_buf_p->last_use = tex_p->last_use;
         if (params->callback)
             pl_d3d12_schedule_callback(gpu, params->callback, params->priv);
         return true;
@@ -856,7 +875,7 @@ bool pl_d3d12_tex_download(pl_gpu gpu,
     struct download_callback *cb = pl_zalloc(NULL, sizeof(*cb));
     *cb = (struct download_callback) {
         .resource = dst_resource,
-        .dst = params->ptr,
+        .dst = dst_buf_p ? dst_buf_p->map + params->buf_offset : params->ptr,
         .dst_row_pitch = params->row_pitch,
         .dst_depth_pitch = params->depth_pitch,
         .src_row_pitch = footprint.Footprint.RowPitch,
@@ -867,9 +886,13 @@ bool pl_d3d12_tex_download(pl_gpu gpu,
         .priv = params->priv,
     };
     if (params->callback) {
+        if (dst_buf_p)
+            dst_buf_p->last_use = pl_d3d12_pending_fence(gpu);
         pl_d3d12_schedule_callback(gpu, finish_download, cb);
     } else {
         uint64_t fence = pl_d3d12_cmd_submit(gpu);
+        if (dst_buf_p && dst_buf_p->last_use > fence)
+            fence = dst_buf_p->last_use;
         pl_d3d12_wait_fence(gpu, fence);
         finish_download(cb);
     }
@@ -883,10 +906,12 @@ error:
 
 bool pl_d3d12_tex_poll(pl_gpu gpu, pl_tex tex, uint64_t timeout)
 {
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct pl_tex_d3d12 *tex_p = PL_PRIV(tex);
     if (!tex_p->last_use)
         return false;
 
-    pl_d3d12_cmd_submit(gpu);
+    if (tex_p->last_use > p->last_submit)
+        pl_d3d12_cmd_submit(gpu);
     return !pl_d3d12_poll_fence(gpu, tex_p->last_use, timeout);
 }

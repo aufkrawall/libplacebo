@@ -46,10 +46,30 @@ bool pl_d3d12_record_bufs(pl_gpu gpu,
         return false;
 
     // Transition the buffers on the currently open command list so the
-    // barriers precede whatever the callback records.
-    for (int i = 0; i < params->num_buffers; i++)
-        pl_d3d12_transition_buf(gpu, params->buffers[i].buf,
-                                params->buffers[i].state);
+    // barriers precede whatever the callback records. Emit a UAV barrier
+    // when a buffer is already in UNORDERED_ACCESS so consecutive UAV passes
+    // on the same buffer are properly ordered.
+    for (int i = 0; i < params->num_buffers; i++) {
+        pl_buf buf = params->buffers[i].buf;
+        D3D12_RESOURCE_STATES state = params->buffers[i].state;
+        struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
+        if (buf_p->state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+            state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        {
+            ID3D12GraphicsCommandList *uav_cmd = pl_d3d12_cmd_begin(gpu);
+            if (!uav_cmd)
+                return false;
+            D3D12_RESOURCE_BARRIER barrier = {
+                .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                .UAV = { .pResource = buf_p->resource },
+            };
+            ID3D12GraphicsCommandList_ResourceBarrier(uav_cmd, 1, &barrier);
+            buf_p->readback_valid = false;
+            buf_p->last_use = pl_d3d12_pending_fence(gpu);
+        } else {
+            pl_d3d12_transition_buf(gpu, buf, state);
+        }
+    }
 
     struct d3d12_desc_range range = {0};
     if (params->descriptor_count > 0 &&
@@ -385,6 +405,7 @@ void pl_d3d12_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset, pl_buf src,
 
 bool pl_d3d12_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
 {
+    struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct pl_buf_d3d12 *buf_p = PL_PRIV(buf);
     if (!buf_p->last_use)
         return false;
@@ -398,6 +419,9 @@ bool pl_d3d12_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
     if (buf->params.host_readable && !buf_p->map && !buf_p->readback_valid)
         stage_readback(gpu, buf, 0, buf->params.size);
 
-    pl_d3d12_cmd_submit(gpu);
+    // Only submit if this buffer actually has work in the open command list;
+    // avoid splitting unrelated command lists on already-submitted buffers.
+    if (buf_p->last_use > p->last_submit)
+        pl_d3d12_cmd_submit(gpu);
     return !pl_d3d12_poll_fence(gpu, buf_p->last_use, timeout);
 }

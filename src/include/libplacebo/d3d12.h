@@ -229,6 +229,11 @@ struct pl_d3d12_hold_params {
     pl_tex tex;
     D3D12_RESOURCE_STATES state;
     pl_d3d12_fence signal;
+    // If true (and `signal.fence` is NULL), record the transition on the
+    // currently open command list without submitting it yet, so callers
+    // holding multiple planes can submit all transitions together on the
+    // final plane's hold call.
+    bool defer_submit;
 };
 
 #define pl_d3d12_hold_params(...) \

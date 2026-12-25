@@ -100,7 +100,30 @@ void pl_d3d12_wait_fence(pl_gpu gpu, uint64_t value)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
     struct d3d12_ctx *ctx = p->ctx;
-    if (!value || completed_fence(p) >= value) {
+    if (!value) {
+        pl_d3d12_poll(gpu);
+        return;
+    }
+    if (ctx->is_failed) {
+        pl_d3d12_poll(gpu);
+        return;
+    }
+    // A caller may wait on work recorded on the currently open command list
+    // (for example before rewriting a host-mapped buffer). Submit it so the
+    // fence can actually advance instead of deadlocking forever.
+    if (value > p->last_submit) {
+        pl_d3d12_cmd_submit(gpu);
+        if (ctx->is_failed) {
+            pl_d3d12_poll(gpu);
+            return;
+        }
+        if (value > p->last_submit) {
+            PL_ERR(gpu, "Cannot wait for unsubmitted D3D12 fence %" PRIu64
+                   " (last submitted %" PRIu64 ")", value, p->last_submit);
+            return;
+        }
+    }
+    if (completed_fence(p) >= value || ctx->is_failed) {
         // Completion callbacks and deferred releases still need draining
         // when the GPU won the race before the caller entered this function.
         pl_d3d12_poll(gpu);
@@ -121,6 +144,11 @@ void pl_d3d12_wait_fence(pl_gpu gpu, uint64_t value)
         if (wait == WAIT_OBJECT_0) {
             if (completed_fence(p) >= value)
                 break;
+            // On device removal D3D12 signals all fence events immediately
+            // while GetCompletedValue() returns UINT64_MAX (which
+            // completed_fence() converts to 0 and flags ctx->is_failed).
+            if (ctx->is_failed)
+                return;
             hr = ID3D12Fence_SetEventOnCompletion(p->fence, value,
                                                   p->fence_event);
             if (FAILED(hr)) {
@@ -146,7 +174,12 @@ void pl_d3d12_wait_fence(pl_gpu gpu, uint64_t value)
 bool pl_d3d12_poll_fence(pl_gpu gpu, uint64_t value, uint64_t timeout)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(gpu);
-    if (!value || ID3D12Fence_GetCompletedValue(p->fence) >= value)
+    uint64_t done = ID3D12Fence_GetCompletedValue(p->fence);
+    if (done == UINT64_MAX) {
+        pl_d3d12_after_error(p->ctx, DXGI_ERROR_DEVICE_REMOVED);
+        return true;
+    }
+    if (!value || done >= value || p->ctx->is_failed)
         return true;
     if (!timeout)
         return false;
@@ -169,7 +202,12 @@ bool pl_d3d12_poll_fence(pl_gpu gpu, uint64_t value, uint64_t timeout)
         // Rounded up, or the last fraction of a millisecond would be polled.
         DWORD wait = WaitForSingleObject(p->fence_event,
                                          PL_MIN(left * 1e3, 1e9) + 1);
-        if (ID3D12Fence_GetCompletedValue(p->fence) >= value)
+        done = ID3D12Fence_GetCompletedValue(p->fence);
+        if (done == UINT64_MAX) {
+            pl_d3d12_after_error(p->ctx, DXGI_ERROR_DEVICE_REMOVED);
+            return true;
+        }
+        if (done >= value || p->ctx->is_failed)
             return true;
         if (wait != WAIT_OBJECT_0)
             return false;
@@ -179,7 +217,12 @@ bool pl_d3d12_poll_fence(pl_gpu gpu, uint64_t value, uint64_t timeout)
 bool pl_d3d12_idle(pl_d3d12 d3d12)
 {
     struct pl_gpu_d3d12 *p = PL_PRIV(d3d12->gpu);
-    return ID3D12Fence_GetCompletedValue(p->fence) >= p->last_submit;
+    uint64_t done = ID3D12Fence_GetCompletedValue(p->fence);
+    if (done == UINT64_MAX) {
+        pl_d3d12_after_error(p->ctx, DXGI_ERROR_DEVICE_REMOVED);
+        return true;
+    }
+    return done >= p->last_submit || p->ctx->is_failed;
 }
 
 static struct d3d12_cmd *new_cmd(pl_gpu gpu)
