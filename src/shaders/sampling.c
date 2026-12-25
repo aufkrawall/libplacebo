@@ -707,7 +707,8 @@ static void polar_sample_loops(pl_shader sh, pl_filter filter, ident_t tex,
                                float antiring)
 {
     static const char *const types[] = { "float", "vec2", "vec3", "vec4" };
-    const char *type = types[__builtin_popcount(comp_mask) - 1];
+    const int num_comps = __builtin_popcount(comp_mask);
+    const char *type = types[num_comps - 1];
     char swiz[5] = {0};
     for (int c = 0, n = 0; c < 4; c++) {
         if (comp_mask & (1 << c))
@@ -747,8 +748,13 @@ static void polar_sample_loops(pl_shader sh, pl_filter filter, ident_t tex,
          "wsum += w;                                    \n"
          "sum += w * c;                                 \n"
          "}}                                            \n"
-         "sum *= "$" / wsum;                            \n",
-         weight, scale);
+         "if (wsum > 0.0) {                             \n"
+         "    sum *= "$" / wsum;                        \n"
+         "} else {                                      \n"
+         "    sum = "$" * textureLod("$",               \n"
+         "        base + pt * round(fcoord), 0.0).%s;   \n"
+         "}                                             \n",
+         weight, scale, scale, tex, swiz);
 
     if (antiring > 0) {
         // Restrict the result to the range of the nearest texels, i.e. those in
@@ -757,6 +763,7 @@ static void polar_sample_loops(pl_shader sh, pl_filter filter, ident_t tex,
         // extend this range if required (HDR and negative RGB).
         ident_t ar_radius = sh_var_float(sh, "polar_ar_radius",
                                          filter->radius_zero, true);
+        ident_t ar_strength = sh_var_float(sh, "polar_antiring", antiring, true);
         GLSL("%s lo = %s(0.0), hi = %s(0.0);                \n",
              type, type, type);
         BEGIN_TEXELS(ar_radius);
@@ -784,14 +791,22 @@ static void polar_sample_loops(pl_shader sh, pl_filter filter, ident_t tex,
              "qw += q;                                      \n"
              "psum += p * c;                                \n"
              "qsum += q * c;                                \n"
-             "}}                                            \n"
-             "p = mix(lo, hi, psum / pw);                   \n"
-             "q = mix(lo, hi, qsum / qw);                   \n"
+             "}}                                            \n");
+        // A narrow main lobe (radius_zero < sqrt(0.5), e.g. blur < 0.6) can
+        // miss all texels near pixel centers; avoid 0/0 NaNs.
+        if (num_comps == 1) {
+            GLSL("if (pw > 0.0 && qw > 0.0) {               \n");
+        } else {
+            GLSL("if (all(greaterThan(min(pw, qw), %s(0.0)))) { \n", type);
+        }
+        GLSL("    p = mix(lo, hi, psum / pw);               \n"
+             "    q = mix(lo, hi, qsum / qw);               \n"
              // Use the average if the two should overlap
-             "c = 0.5 * (p + q);                            \n"
-             "c = clamp(sum, min(p, c), max(q, c));         \n"
-             "sum = mix(sum, c, "$");                       \n",
-             SH_FLOAT(antiring));
+             "    c = 0.5 * (p + q);                        \n"
+             "    c = clamp(sum, min(p, c), max(q, c));     \n"
+             "    sum = mix(sum, c, "$");                   \n"
+             "}                                             \n",
+             ar_strength);
     }
 
 #undef BEGIN_TEXELS

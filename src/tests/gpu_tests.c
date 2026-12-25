@@ -3449,7 +3449,7 @@ static void pl_polar_recompile_test(pl_gpu gpu)
                         .new_h = groups[g][n][1],
                     ), pl_sample_filter_params(
                         .filter = pl_filter_ewa_lanczos,
-                        .antiring = ar ? 0.6f : 0.0f,
+                        .antiring = ar ? 0.3f + 0.1f * n : 0.0f,
                         .no_compute = !compute,
                         .lut = &lut,
                     )));
@@ -3645,6 +3645,51 @@ static void pl_polar_accuracy_test(pl_gpu gpu)
             pl_shader_obj_destroy(&lut);
         }
         pl_tex_destroy(gpu, &src_tex);
+    }
+
+    // Narrow blur (radius_zero < sqrt(0.5)) can miss all texels near pixel
+    // centers; must stay finite for both scalar (1-comp) and vector paths.
+    for (int comps = 1; comps <= 4; comps += 3) {
+        pl_fmt nfmt = pl_find_fmt(gpu, PL_FMT_FLOAT, comps, 32, 32,
+                                  PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE |
+                                  PL_FMT_CAP_HOST_READABLE);
+        if (!nfmt)
+            continue;
+        for (int i = 0; i < SIZE * SIZE * comps; i++)
+            src[i] = (i % 7) / 6.0f;
+        pl_tex nsrc = pl_tex_create(gpu, pl_tex_params(
+            .w = SIZE, .h = SIZE, .format = nfmt, .sampleable = true,
+            .initial_data = src,
+        ));
+        pl_tex ndst = pl_tex_create(gpu, pl_tex_params(
+            .w = MAX_SIZE, .h = MAX_SIZE, .format = nfmt,
+            .renderable = true, .host_readable = true,
+        ));
+        REQUIRE(nsrc && ndst);
+        struct pl_filter_config narrow = pl_filter_ewa_lanczos;
+        narrow.blur = 0.5f;
+        pl_shader_obj lut = NULL;
+        pl_shader sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_sample_polar(sh, pl_sample_src(
+            .tex = nsrc, .new_w = MAX_SIZE, .new_h = MAX_SIZE,
+        ), pl_sample_filter_params(
+            .filter = narrow,
+            .antiring = 0.8f,
+            .lut = &lut,
+        )));
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(
+            .shader = &sh,
+            .target = ndst,
+        )));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = ndst,
+            .ptr = dst,
+        )));
+        for (int i = 0; i < MAX_SIZE * MAX_SIZE * comps; i++)
+            REQUIRE(isfinite(dst[i]));
+        pl_shader_obj_destroy(&lut);
+        pl_tex_destroy(gpu, &nsrc);
+        pl_tex_destroy(gpu, &ndst);
     }
 
     pl_dispatch_destroy(&dp);
